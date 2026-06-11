@@ -152,8 +152,11 @@ body { padding: 5px; }
 /* ── Header ── */
 .header {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
   margin-bottom: 0;
 }
 .header-title {
@@ -161,12 +164,15 @@ body { padding: 5px; }
   font-weight: 600;
   color: var(--header-color);
   letter-spacing: 0;
+  white-space: nowrap;
 }
 
 /* ── Tool pill ── */
 .tool-pill {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  min-width: 0;
   padding: 2px 6px;
   border-radius: 8px;
   font-size: 10px;
@@ -176,6 +182,26 @@ body { padding: 5px; }
   letter-spacing: 0;
   background: #52525b;
   box-shadow: 0 1px 4px rgba(24, 24, 27, 0.12);
+  overflow: hidden;
+  cursor: default;
+}
+.tool-pill-text {
+  display: inline-block;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  will-change: transform;
+}
+.tool-pill.is-marquee:hover > .tool-pill-text {
+  text-overflow: clip;
+  overflow: visible;
+  animation: pill-marquee 1.5s ease-in-out 1 forwards;
+}
+@keyframes pill-marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(var(--marquee-shift, 0)); }
 }
 .tool-pill[data-tool="Bash"]  { background: #e36b51; }
 .tool-pill[data-tool="Edit"]  { background: #3f83c6; }
@@ -340,7 +366,7 @@ body { padding: 5px; }
 <div class="card" id="card">
   <div class="header">
     <span class="header-title">Permission Request</span>
-    <span class="tool-pill" id="toolPill"></span>
+    <span class="tool-pill" id="toolPill"><span class="tool-pill-text" id="toolPillText"></span></span>
   </div>
 
   <div class="session-tag" id="sessionTag"></div>
@@ -358,6 +384,23 @@ body { padding: 5px; }
 <script>
 const card = document.getElementById("card");
 const toolPill = document.getElementById("toolPill");
+const toolPillText = document.getElementById("toolPillText");
+function stopToolPillMarquee() {
+  toolPill.classList.remove("is-marquee");
+  toolPill.style.removeProperty("--marquee-shift");
+}
+function startToolPillMarqueeIfOverflowing() {
+  const overflow = toolPillText.scrollWidth - toolPillText.clientWidth;
+  if (overflow <= 0) return;
+  toolPill.style.setProperty("--marquee-shift", `-${overflow}px`);
+  toolPill.classList.add("is-marquee");
+}
+function setToolPillText(value) {
+  stopToolPillMarquee();
+  toolPillText.textContent = value || "";
+}
+toolPill.addEventListener("mouseenter", startToolPillMarqueeIfOverflowing);
+toolPill.addEventListener("mouseleave", stopToolPillMarquee);
 const commandBlock = document.getElementById("commandBlock");
 const btnAllow = document.getElementById("btnAllow");
 const btnDeny = document.getElementById("btnDeny");
@@ -438,6 +481,7 @@ function revealCard() {
 }
 
 function show(data) {
+  stopToolPillMarquee();
   elicitationMode = data.isElicitation || false;
   setSessionTag(data);
   allowBehavior = "allow";
@@ -448,7 +492,7 @@ function show(data) {
 
   if (data.isAgentNotify) {
     headerTitle.textContent = data.notifyTitle || (data.lang === "zh" ? "AI 可能需要你查看一下" : "AI may need attention");
-    toolPill.textContent = data.agentName || data.toolName || "Agent";
+    setToolPillText(data.agentName || data.toolName || "Agent");
     toolPill.setAttribute("data-tool", data.toolName || data.agentName || "Agent");
     toolPill.style.display = "";
 
@@ -479,7 +523,7 @@ function show(data) {
 
     const rawName = data.toolName || "unknown";
     const displayName = rawName.charAt(0).toUpperCase() + rawName.slice(1);
-    toolPill.textContent = displayName;
+    setToolPillText(displayName);
     toolPill.setAttribute("data-tool", displayName);
     toolPill.style.display = "";
 
@@ -560,7 +604,7 @@ function show(data) {
   // Codex notify mode — informational bubble with Dismiss button only
   if (data.toolName === "CodexExec") {
     headerTitle.textContent = data.lang === "zh" ? "Codex \u6743\u9650\u8BF7\u6C42" : "Codex Permission";
-    toolPill.textContent = "CODEX";
+    setToolPillText("CODEX");
     toolPill.setAttribute("data-tool", "CodexExec");
     toolPill.style.display = "";
     commandBlock.textContent = (data.toolInput && data.toolInput.command) || "(unknown)";
@@ -582,7 +626,7 @@ function show(data) {
   btnDeny.style.display = isPlanReview ? "none" : "";
 
   // Tool pill
-  toolPill.textContent = data.toolName || "Unknown";
+  setToolPillText(data.toolName || "Unknown");
   toolPill.setAttribute("data-tool", data.toolName || "");
 
   // Command block (textContent only — never innerHTML)

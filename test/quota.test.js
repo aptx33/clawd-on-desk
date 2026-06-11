@@ -87,3 +87,12 @@ describe("_isAgQuotaExhausted", () => {
     assert.ok(!quota.__test._isAgQuotaExhausted("active", ""));
   });
 });
+
+describe("_isCpaAuthEnabled", () => {
+  it("过滤 CPA 中已停用的凭证", () => {
+    assert.strictEqual(quota.__test._isCpaAuthEnabled({ provider: "codex", disabled: true, status: "disabled" }), false);
+    assert.strictEqual(quota.__test._isCpaAuthEnabled({ provider: "codex", disabled: false, status: "disabled" }), false);
+    assert.strictEqual(quota.__test._isCpaAuthEnabled({ provider: "codex", enabled: false, status: "active" }), false);
+    assert.strictEqual(quota.__test._isCpaAuthEnabled({ provider: "codex", disabled: false, status: "active" }), true);
+  });
+});

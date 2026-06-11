@@ -155,10 +155,10 @@ describe("prefs.validate", () => {
 });
 
 describe("prefs.migrate", () => {
-  it("upgrades v0 (no version field) to v1", () => {
+  it("upgrades v0 (no version field) to current version", () => {
     const raw = { lang: "zh", soundMuted: true };
     const upgraded = prefs.migrate(raw);
-    assert.strictEqual(upgraded.version, 1);
+    assert.strictEqual(upgraded.version, prefs.CURRENT_VERSION);
     assert.ok(upgraded.agents && typeof upgraded.agents === "object");
     assert.ok(upgraded.themeOverrides && typeof upgraded.themeOverrides === "object");
     // Original fields preserved
@@ -166,15 +166,19 @@ describe("prefs.migrate", () => {
     assert.strictEqual(upgraded.soundMuted, true);
   });
 
-  it("leaves v1 files alone", () => {
+  it("upgrades v1 files and preserves existing agent flags", () => {
     const raw = {
       version: 1,
       lang: "en",
       agents: { "claude-code": { enabled: false } },
+      quotaShowAntigravity: true,
+      quotaShowGemini: true,
     };
     const upgraded = prefs.migrate(raw);
-    assert.strictEqual(upgraded.version, 1);
+    assert.strictEqual(upgraded.version, prefs.CURRENT_VERSION);
     assert.strictEqual(upgraded.agents["claude-code"].enabled, false);
+    assert.strictEqual(upgraded.quotaShowAntigravity, false);
+    assert.strictEqual(upgraded.quotaShowGemini, false);
   });
 
   it("backfills positionSaved=true for files with non-zero x/y", () => {
@@ -228,7 +232,7 @@ describe("prefs.load", () => {
     );
     const { snapshot, locked } = prefs.load(p);
     assert.strictEqual(locked, false);
-    assert.strictEqual(snapshot.version, 1);
+    assert.strictEqual(snapshot.version, prefs.CURRENT_VERSION);
     assert.strictEqual(snapshot.lang, "zh");
     assert.strictEqual(snapshot.x, 100);
     assert.strictEqual(snapshot.y, 200);
@@ -271,7 +275,7 @@ describe("prefs.save", () => {
     assert.strictEqual(snapshot.lang, "zh");
     assert.strictEqual(snapshot.bubbleFollowPet, true);
     assert.strictEqual(snapshot.x, 42);
-    assert.strictEqual(snapshot.version, 1);
+    assert.strictEqual(snapshot.version, prefs.CURRENT_VERSION);
   });
 
   it("validates before writing — bad fields fall back to defaults on disk", () => {

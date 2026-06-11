@@ -12,7 +12,9 @@
     "test": "node --test test/*.test.js",
     "install:gemini-hooks": "node hooks/gemini-install.js",
     "install:cursor-hooks": "node hooks/cursor-install.js",
-    "install:kiro-hooks": "node hooks/kiro-install.js"
+    "install:kiro-hooks": "node hooks/kiro-install.js",
+    "install:codex-hooks": "node hooks/codex-install.js",
+    "uninstall:codex-hooks": "node hooks/codex-install.js --uninstall"
   },
   "keywords": [
     "clawd",

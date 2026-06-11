@@ -203,14 +203,40 @@ html, body {
 .bar-label-row {
   display: flex;
   justify-content: space-between;
-  align-items: baseline;
+  align-items: center;
   margin-bottom: 3px;
 }
 
 .bar-label {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
   font-size: 11px;
   font-weight: 600;
+  line-height: 1.2;
   color: var(--text-secondary);
+}
+
+.reset-countdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  color: inherit;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.reset-countdown.is-leading {
+  margin-left: 0;
+}
+
+.reset-countdown svg {
+  display: block;
+  width: 11px;
+  height: 11px;
+  color: #b4befe;
+  flex-shrink: 0;
 }
 
 .bar-value {
@@ -218,6 +244,12 @@ html, body {
   font-weight: 700;
   font-family: 'JetBrains Mono', monospace;
   color: var(--text-primary);
+}
+
+.bar-reset-time {
+  color: var(--text-muted);
+  font-weight: 500;
+  margin-left: 8px;
 }
 
 .bar-track {
@@ -279,13 +311,40 @@ html, body {
 }
 
 .cred-plan {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 44px;
+  height: 18px;
   font-size: 10px;
   font-weight: 700;
+  line-height: 1;
   color: var(--text-muted);
   background: var(--toggle-bg);
-  padding: 1px 6px;
-  border-radius: 4px;
+  border: 1px solid var(--section-border);
+  padding: 0;
+  border-radius: 6px;
   margin-left: 4px;
+  vertical-align: middle;
+}
+
+.cred-plan-team {
+  color: #0284C7;
+  background: #E0F2FE;
+  border-color: #BAE6FD;
+}
+
+.cred-plan-pro {
+  color: #7E22CE;
+  background: #F3E8FF;
+  border-color: #E9D5FF;
+}
+
+.cred-plan-free {
+  color: #64748B;
+  background: #F1F5F9;
+  border-color: #E2E8F0;
 }
 
 
@@ -333,10 +392,10 @@ html, body {
     <div class="toggle-chip active" data-source="codex" onclick="toggleSource('codex')">
       <span class="dot" style="background:var(--dot-codex)"></span>Codex
     </div>
-    <div class="toggle-chip active" data-source="antigravity" onclick="toggleSource('antigravity')">
+    <div class="toggle-chip" data-source="antigravity" onclick="toggleSource('antigravity')">
       <span class="dot" style="background:var(--dot-antigravity)"></span>Antigravity
     </div>
-    <div class="toggle-chip active" data-source="gemini" onclick="toggleSource('gemini')">
+    <div class="toggle-chip" data-source="gemini" onclick="toggleSource('gemini')">
       <span class="dot" style="background:var(--dot-gemini)"></span>Gemini
     </div>
     <div class="header-right">
@@ -360,9 +419,71 @@ let quotaData = null;
 let config = {
   quotaShowCursor: true,
   quotaShowCodex: true,
-  quotaShowAntigravity: true,
-  quotaShowGemini: true,
+  quotaShowAntigravity: false,
+  quotaShowGemini: false,
 };
+const isMockPreview = !window.quotaAPI && new URLSearchParams(window.location.search).has("mock");
+
+function createMockQuotaData() {
+  const now = new Date();
+  const addMinutes = (minutes) => new Date(now.getTime() + minutes * 60000).toISOString();
+  return {
+    updatedAt: now.getTime(),
+    cursor: {
+      used: 155,
+      total: 500,
+      remaining: 345,
+      daysRemaining: 20,
+      dailyAvg: 16.4,
+      resetDate: addMinutes(20 * 1440 + 14 * 60 + 36),
+      percent: 31,
+    },
+    cpa: {
+      codex: [
+        {
+          name: "codex-pro@example.com",
+          plan: "pro",
+          status: "active",
+          fiveHourUsedPct: 38,
+          fiveHourResetSec: 36 * 60,
+          weeklyUsedPct: 59,
+          weeklyResetSec: 2 * 1440 * 60 + 8 * 60 + 20,
+        },
+        {
+          name: "team-account@example.com",
+          plan: "team",
+          status: "active",
+          fiveHourUsedPct: 12,
+          fiveHourResetSec: 4 * 60 + 12,
+          weeklyUsedPct: 27,
+          weeklyResetSec: 5 * 1440 * 60 + 3 * 60 + 8,
+        },
+      ],
+      antigravity: [
+        {
+          name: "antigravity-demo@example.com",
+          status: "active",
+          groups: [
+            { label: "Claude", remainingFraction: 0.61, resetTime: addMinutes(3 * 60 + 22) },
+            { label: "GPT", remainingFraction: 0.41, resetTime: addMinutes(2 * 1440 + 11 * 60 + 7) },
+            { label: "Gemini Pro", remainingFraction: 0.84, resetTime: addMinutes(18 * 60 + 48) },
+          ],
+        },
+      ],
+      gemini: [
+        {
+          name: "cloud-project-demo",
+          project: "cloud-project-demo",
+          status: "active",
+          models: [
+            { modelId: "gemini-3-pro", remainingFraction: 0.72, resetTime: addMinutes(9 * 60 + 16) },
+            { modelId: "gemini-3-flash", remainingFraction: 0.96, resetTime: addMinutes(15 * 60 + 42) },
+          ],
+        },
+      ],
+    },
+  };
+}
 
 function barColor(percent) {
   // percent = remaining percentage (100 = full quota left, 0 = depleted)
@@ -386,17 +507,35 @@ function makeBar(label, percent, valueText) {
     </div>`;
 }
 
+const RESET_ICON_PATH = [
+  "M20.75 12a8.7 8.7 0 0 1-1.858 5.392L17.5 16l-1 1v4.5H21l1-1l-1.33-1.33",
+  "A11.2 11.2 0 0 0 23.25 12C23.25 5.787 18.213.75 12 .75S.75 5.787.75 12",
+  "S5.787 23.25 12 23.25q1.155-.002 2.249-.225l-.498-2.45A8.75 8.75 0 1 1 20.75 12",
+  "M13 6.5v6l-.4.3l-4 3l-1.2-1.6l3.6-2.7v-5z",
+].join("");
+
+function resetCountdownMarkup(text, isLeading = false) {
+  if (!text) return '';
+  const className = isLeading ? "reset-countdown is-leading" : "reset-countdown";
+  return `<span class="${className}">`
+    + `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true">`
+    + `<path d="M0 0h24v24H0z" fill="none"/>`
+    + `<path fill="currentColor" fill-rule="evenodd" d="${RESET_ICON_PATH}" clip-rule="evenodd"/>`
+    + `</svg>${text}</span>`;
+}
+
 function renderCursor(data) {
   if (!data) return '<div class="status-msg">Cursor 未登录</div>';
   const pctRemaining = data.total > 0 ? Math.round((data.remaining / data.total) * 100) : 0;
-  const resetLabel = data.daysRemaining > 0 ? `${data.daysRemaining}天后重置` : '今天重置';
-  const resetDateStr = data.resetDate ? formatResetDateShort(data.resetDate) : '';
+  const resetLabel = data.resetDate ? formatResetDurationFromIso(data.resetDate) : '';
+  const resetTime = data.resetDate ? formatResetDateShort(data.resetDate) : '';
+  const valueText = `${data.used} / ${data.total}${resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : ''}`;
   return `
     <div class="section-header">
       <span class="section-dot" style="background:var(--dot-cursor)"></span>
       <span class="section-title">Cursor Pro</span>
     </div>
-    ${makeBar(resetLabel, pctRemaining, `${data.used} / ${data.total}` + (resetDateStr ? `  <span style="color:var(--text-muted);font-weight:500">${resetDateStr}</span>` : ''))}
+    ${makeBar(resetCountdownMarkup(resetLabel, true), pctRemaining, valueText)}
     <div class="cursor-stats">
       <span class="stat-chip">剩余 <span class="stat-num">${data.remaining}</span> 次</span>
       <span class="stat-chip">日均 <span class="stat-num">${data.dailyAvg}</span> 次</span>
@@ -405,10 +544,17 @@ function renderCursor(data) {
 
 function formatResetDateShort(isoStr) {
   if (!isoStr) return '';
-  const d = new Date(isoStr);
-  const mm = (d.getMonth() + 1).toString().padStart(2, '0');
-  const dd = d.getDate().toString().padStart(2, '0');
-  return `${mm}/${dd}`;
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    hourCycle: 'h23'
+  }).formatToParts(new Date(isoStr));
+  const partMap = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${partMap.month}/${partMap.day} ${partMap.hour}:${partMap.minute}`;
 }
 
 function formatResetTime(resetStr) {
@@ -426,6 +572,25 @@ function formatResetTime(resetStr) {
   return parts.join('');
 }
 
+function formatResetDurationFromEpoch(epoch) {
+  if (!epoch) return '';
+  const diff = epoch - Date.now();
+  if (diff <= 0) return '已重置';
+  const totalMinutes = Math.ceil(diff / 60000);
+  const d = Math.floor(totalMinutes / 1440);
+  const h = Math.floor((totalMinutes % 1440) / 60);
+  const m = totalMinutes % 60;
+  if (d > 0) return `${d}天${h}小时${m}分`;
+  if (h > 0) return `${h}小时${m}分`;
+  return `${m}分`;
+}
+
+function formatResetDurationFromIso(isoStr) {
+  if (!isoStr) return '';
+  const epoch = new Date(isoStr).getTime();
+  return Number.isNaN(epoch) ? '' : formatResetDurationFromEpoch(epoch);
+}
+
 // resetSec → 绝对重置时间戳（基于 quotaData.updatedAt 快照时间，而非当前时间）
 function resetSecToEpoch(seconds) {
   if (!seconds || seconds <= 0) return 0;
@@ -436,17 +601,7 @@ function resetSecToEpoch(seconds) {
 // 从绝对重置时间反推当前剩余倒计时
 function formatResetLabel(seconds) {
   const epoch = resetSecToEpoch(seconds);
-  if (!epoch) return '';
-  const diff = epoch - Date.now();
-  if (diff <= 0) return '';
-  const d = Math.floor(diff / 86400000);
-  const h = Math.floor((diff % 86400000) / 3600000);
-  const m = Math.floor((diff % 3600000) / 60000);
-  let parts = [];
-  if (d > 0) parts.push(`${d}天`);
-  if (h > 0) parts.push(`${h}小时`);
-  if (m > 0) parts.push(`${m}分`);
-  return parts.join('');
+  return formatResetDurationFromEpoch(epoch);
 }
 
 function formatResetDateTime(seconds) {
@@ -468,27 +623,29 @@ function renderCodex(cpaData) {
   let html = '';
   for (const cred of codexList) {
     const planLabel = cred.plan ? cred.plan.charAt(0).toUpperCase() + cred.plan.slice(1) : "";
+    const planKey = (cred.plan || "").toLowerCase();
+    const planClass = ["team", "pro", "free"].includes(planKey) ? ` cred-plan-${planKey}` : "";
 
     html += `<div class="section-header">
       <span class="section-dot" style="background:var(--dot-codex)"></span>
       <span class="section-title">Codex</span>
-      <span class="section-account">${cred.name}${planLabel ? `<span class="cred-plan">${planLabel}</span>` : ''}</span>
+      <span class="section-account">${cred.name}${planLabel ? `<span class="cred-plan${planClass}">${planLabel}</span>` : ''}</span>
     </div>`;
 
     // 5 小时限额
     if (cred.fiveHourUsedPct != null) {
       const remaining = Math.max(0, 100 - cred.fiveHourUsedPct);
-      const resetCountdown = cred.fiveHourResetSec ? `（${formatResetLabel(cred.fiveHourResetSec)}）` : '';
+      const resetCountdown = cred.fiveHourResetSec ? resetCountdownMarkup(formatResetLabel(cred.fiveHourResetSec)) : '';
       const resetTime = formatResetDateTime(cred.fiveHourResetSec);
-      html += makeBar(`5 小时限额${resetCountdown}`, remaining, `${remaining}%` + (resetTime ? `  <span style="color:var(--text-muted);font-weight:500">${resetTime}</span>` : ''));
+      html += makeBar(`5 小时限额${resetCountdown}`, remaining, `${remaining}%${resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : ''}`);
     }
 
     // 周限额
     if (cred.weeklyUsedPct != null) {
       const remaining = Math.max(0, 100 - cred.weeklyUsedPct);
-      const resetCountdown = cred.weeklyResetSec ? `（${formatResetLabel(cred.weeklyResetSec)}）` : '';
+      const resetCountdown = cred.weeklyResetSec ? resetCountdownMarkup(formatResetLabel(cred.weeklyResetSec)) : '';
       const resetTime = formatResetDateTime(cred.weeklyResetSec);
-      html += makeBar(`周限额${resetCountdown}`, remaining, `${remaining}%` + (resetTime ? `  <span style="color:var(--text-muted);font-weight:500">${resetTime}</span>` : ''));
+      html += makeBar(`周限额${resetCountdown}`, remaining, `${remaining}%${resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : ''}`);
     }
   }
   return html;
@@ -499,16 +656,13 @@ function renderModelList(models) {
   if (!models || models.length === 0) return html;
   for (const m of models) {
     const pct = Math.round((m.remainingFraction ?? 0) * 100);
-    let resetStr = '';
+    let resetCountdown = '';
+    let resetTime = '';
     if (m.resetTime && m.resetTime !== '1970-01-01T00:00:00Z') {
-      const rd = new Date(m.resetTime);
-      const mm = (rd.getMonth() + 1).toString().padStart(2, '0');
-      const dd = rd.getDate().toString().padStart(2, '0');
-      const hh = rd.getHours().toString().padStart(2, '0');
-      const mi = rd.getMinutes().toString().padStart(2, '0');
-      resetStr = `  <span style="color:var(--text-muted);font-weight:500">${mm}/${dd} ${hh}:${mi}</span>`;
+      resetCountdown = resetCountdownMarkup(formatResetDurationFromIso(m.resetTime));
+      resetTime = formatResetDateShort(m.resetTime);
     }
-    html += makeBar(m.modelId, pct, `${pct}%${resetStr}`);
+    html += makeBar(`${m.modelId}${resetCountdown}`, pct, `${pct}%${resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : ''}`);
   }
   return html;
 }
@@ -617,6 +771,11 @@ function doRefresh() {
   const btn = $("#refreshBtn");
   btn.classList.add("spinning");
   setTimeout(() => btn.classList.remove("spinning"), 1000);
+  if (isMockPreview) {
+    quotaData = createMockQuotaData();
+    render();
+    return;
+  }
   if (window.quotaAPI) window.quotaAPI.requestRefresh();
 }
 
@@ -646,6 +805,8 @@ if (window.quotaAPI) {
     }
     render();
   });
+} else if (isMockPreview) {
+  quotaData = createMockQuotaData();
 }
 
 // Initial render

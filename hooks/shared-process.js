@@ -133,7 +133,10 @@ function createPidResolver(options) {
           }
           parentPid = parseInt(ppidOut, 10);
         }
-      } catch { break; }
+      } catch {
+        if (pid && pidChain.length === 0) pidChain.push(pid);
+        break;
+      }
 
       pidChain.push(pid);
       if (!detectedEditor && editorMap[name]) detectedEditor = editorMap[name];

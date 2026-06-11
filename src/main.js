@@ -5,6 +5,7 @@ const { applyStationaryCollectionBehavior } = require("./mac-window");
 const hitGeometry = require("./hit-geometry");
 const { findNearestWorkArea, computeLooseClamp, SYNTHETIC_WORK_AREA } = require("./work-area");
 const { getLaunchSizingWorkArea, getProportionalPixelSize } = require("./size-utils");
+const { keepOutOfTaskbar } = require("./taskbar");
 
 // ── Autoplay policy: allow sound playback without user gesture ──
 // MUST be set before any BrowserWindow is created (before app.whenReady)
@@ -177,18 +178,19 @@ function flushRuntimeStateToPrefs() {
 }
 
 const CodexSubagentClassifier = require("../agents/codex-subagent-classifier");
+const createAgentRuntimeMain = require("./agent-runtime-main");
 const _codexSubagentClassifier = new CodexSubagentClassifier();
-let _codexMonitor = null;          // Codex CLI JSONL log polling instance
+let _agentRuntime = null;
 let _geminiMonitor = null;         // Gemini CLI session JSON polling instance
 
 // Hook-based agents have no module-level monitor — they're gated at the
 // HTTP route layer. Only log-poll agents hit these branches.
 function startMonitorForAgent(agentId) {
-  if (agentId === "codex" && _codexMonitor) _codexMonitor.start();
+  if (agentId === "codex" && _agentRuntime) _agentRuntime.startMonitorForAgent(agentId);
   else if (agentId === "gemini-cli" && _geminiMonitor) _geminiMonitor.start();
 }
 function stopMonitorForAgent(agentId) {
-  if (agentId === "codex" && _codexMonitor) _codexMonitor.stop();
+  if (agentId === "codex" && _agentRuntime) _agentRuntime.stopMonitorForAgent(agentId);
   else if (agentId === "gemini-cli" && _geminiMonitor) _geminiMonitor.stop();
 }
 
@@ -309,10 +311,10 @@ function autoShowIfNeeded() {
   if (!_autoHidden) return;
   if (!win || win.isDestroyed()) return;
   win.showInactive();
-  if (isLinux) win.setSkipTaskbar(true);
+  keepOutOfTaskbar(win);
   if (hitWin && !hitWin.isDestroyed()) {
     hitWin.showInactive();
-    if (isLinux) hitWin.setSkipTaskbar(true);
+    keepOutOfTaskbar(hitWin);
   }
   reapplyMacVisibility();
   applyPetOpacity();
@@ -334,16 +336,16 @@ function togglePetVisibility() {
   _autoHidden = false;
   if (petHidden) {
     win.showInactive();
-    if (isLinux) win.setSkipTaskbar(true);
+    keepOutOfTaskbar(win);
     if (hitWin && !hitWin.isDestroyed()) {
       hitWin.showInactive();
-      if (isLinux) hitWin.setSkipTaskbar(true);
+      keepOutOfTaskbar(hitWin);
     }
     // Restore any permission bubbles that were hidden
     for (const perm of pendingPermissions) {
       if (perm.bubble && !perm.bubble.isDestroyed()) {
         perm.bubble.showInactive();
-        if (isLinux) perm.bubble.setSkipTaskbar(true);
+        keepOutOfTaskbar(perm.bubble);
       }
     }
     syncUpdateBubbleVisibility();
@@ -410,6 +412,7 @@ function syncHitStateAfterLoad() {
 function syncRendererStateAfterLoad({ includeStartupRecovery = true } = {}) {
   if (_mini.getMiniMode()) {
     sendToRenderer("mini-mode-change", true, _mini.getMiniEdge());
+    _mini.syncContainedClip();
   }
   if (doNotDisturb) {
     sendToRenderer("dnd-change", true);
@@ -692,10 +695,28 @@ function syncHitWin() {
   const h = Math.round(hit.bottom - hit.top);
   if (w <= 0 || h <= 0) return;
   hitWin.setBounds({ x, y, width: w, height: h });
+  const seam = _mini.getContainedSeam();
+  let shape = { x: 0, y: 0, width: w, height: h };
+  if (seam && Number.isFinite(seam.boundary)) {
+    const rel = Math.round(seam.boundary - x);
+    if (seam.edge === "right") {
+      shape.width = Math.max(0, Math.min(w, rel));
+    } else {
+      shape.x = Math.max(0, Math.min(w, rel));
+      shape.width = Math.max(0, w - shape.x);
+    }
+  }
   // Update shape if hitbox dimensions changed (e.g. after resize)
-  if (w !== _lastHitW || h !== _lastHitH) {
+  if (
+    w !== _lastHitW ||
+    h !== _lastHitH ||
+    !syncHitWin._lastShape ||
+    syncHitWin._lastShape.x !== shape.x ||
+    syncHitWin._lastShape.width !== shape.width
+  ) {
     _lastHitW = w; _lastHitH = h;
-    hitWin.setShape([{ x: 0, y: 0, width: w, height: h }]);
+    syncHitWin._lastShape = shape;
+    hitWin.setShape(shape.width > 0 ? [shape] : []);
   }
 }
 
@@ -758,7 +779,7 @@ const _permCtx = {
   },
 };
 const _perm = require("./permission")(_permCtx);
-const { showPermissionBubble, resolvePermissionEntry, sendPermissionResponse, repositionBubbles, permLog, PASSTHROUGH_TOOLS, showCodexNotifyBubble, clearCodexNotifyBubbles, showAgentNotifyBubble, clearAgentNotifyBubbles, syncPermissionShortcuts, replyOpencodePermission } = _perm;
+const { showPermissionBubble, resolvePermissionEntry, sendPermissionResponse, repositionBubbles, permLog, PASSTHROUGH_TOOLS, addPendingPermission, removePendingPermission, showCodexNotifyBubble, clearCodexNotifyBubbles, showAgentNotifyBubble, clearAgentNotifyBubbles, syncPermissionShortcuts, replyOpencodePermission } = _perm;
 const pendingPermissions = _perm.pendingPermissions;
 let permDebugLog = null; // set after app.whenReady()
 let updateDebugLog = null; // set after app.whenReady()
@@ -943,6 +964,13 @@ const _focus = require("./focus")({ _allowSetForeground });
 const { initFocusHelper, killFocusHelper, focusTerminalWindow, clearMacFocusCooldownTimer } = _focus;
 
 // ── HTTP server — delegated to src/server.js ──
+function updateSessionFromServer(sessionId, state, event, options) {
+  if (_agentRuntime && typeof _agentRuntime.updateSessionFromServer === "function") {
+    return _agentRuntime.updateSessionFromServer(sessionId, state, event, options);
+  }
+  return updateSession(sessionId, state, event, options);
+}
+
 const _serverCtx = {
   get autoStartWithClaude() { return autoStartWithClaude; },
   get doNotDisturb() { return doNotDisturb; },
@@ -954,13 +982,16 @@ const _serverCtx = {
   isAgentEnabled: (agentId) => _isAgentEnabled({ agents: _settingsController.get("agents") }, agentId),
   isAgentPermissionsEnabled: (agentId) => _isAgentPermissionsEnabled({ agents: _settingsController.get("agents") }, agentId),
   setState,
-  updateSession,
+  updateSession: updateSessionFromServer,
   resolvePermissionEntry,
   sendPermissionResponse,
   showPermissionBubble,
+  addPendingPermission,
+  removePendingPermission,
   replyOpencodePermission,
   permLog,
   noteAgentActivity,
+  codexSubagentClassifier: _codexSubagentClassifier,
   onServerStateReceived: (state) => {
     const activeStates = new Set(["working", "thinking", "juggling", "attention", "error", "notification", "sweeping", "carrying"]);
     if (activeStates.has(state)) {
@@ -972,6 +1003,18 @@ const _serverCtx = {
 };
 const _server = require("./server")(_serverCtx);
 const { startHttpServer, getHookServerPort } = _server;
+
+_agentRuntime = createAgentRuntimeMain({
+  codexSubagentClassifier: _codexSubagentClassifier,
+  getServer: () => _server,
+  getStateRuntime: () => _state,
+  getPermissionRuntime: () => _perm,
+  isAgentEnabled: (agentId) => _isAgentEnabled({ agents: _settingsController.get("agents") }, agentId),
+  updateSession,
+  noteAgentActivity,
+  showCodexNotifyBubble,
+  clearCodexNotifyBubbles,
+});
 
 // ── alwaysOnTop recovery (Windows DWM / Shell can strip TOPMOST flag) ──
 // The "always-on-top-changed" event only fires from Electron's own SetAlwaysOnTop
@@ -1023,18 +1066,25 @@ function startTopmostWatchdog() {
   topmostWatchdog = setInterval(() => {
     if (win && !win.isDestroyed()) {
       win.setAlwaysOnTop(true, WIN_TOPMOST_LEVEL);
+      keepOutOfTaskbar(win);
     }
     // Keep hitWin topmost too
     if (hitWin && !hitWin.isDestroyed()) {
       hitWin.setAlwaysOnTop(true, WIN_TOPMOST_LEVEL);
+      keepOutOfTaskbar(hitWin);
     }
     for (const perm of pendingPermissions) {
-      if (perm.bubble && !perm.bubble.isDestroyed() && perm.bubble.isVisible()) perm.bubble.setAlwaysOnTop(true, WIN_TOPMOST_LEVEL);
+      if (perm.bubble && !perm.bubble.isDestroyed() && perm.bubble.isVisible()) {
+        perm.bubble.setAlwaysOnTop(true, WIN_TOPMOST_LEVEL);
+        keepOutOfTaskbar(perm.bubble);
+      }
     }
     const updateBubbleWin = _updateBubble.getBubbleWindow();
     if (updateBubbleWin && !updateBubbleWin.isDestroyed() && updateBubbleWin.isVisible()) {
       updateBubbleWin.setAlwaysOnTop(true, WIN_TOPMOST_LEVEL);
+      keepOutOfTaskbar(updateBubbleWin);
     }
+    if (contextMenuOwner && !contextMenuOwner.isDestroyed()) keepOutOfTaskbar(contextMenuOwner);
   }, TOPMOST_WATCHDOG_MS);
 }
 
@@ -1451,8 +1501,7 @@ function createWindow() {
   }
   win.loadFile(path.join(__dirname, "index.html"));
   win.showInactive();
-  // Linux WMs may reset skipTaskbar after showInactive — re-apply explicitly
-  if (isLinux) win.setSkipTaskbar(true);
+  keepOutOfTaskbar(win);
   // macOS: apply after showInactive() — it resets NSWindowCollectionBehavior
   reapplyMacVisibility();
 
@@ -1502,13 +1551,13 @@ function createWindow() {
       },
     });
     // setShape: native hit region, no per-pixel alpha dependency.
-    // hitWin has no visual content — clipping is irrelevant.
+    // syncHitWin() reapplies seam clipping for restored mini-mode windows.
     hitWin.setShape([{ x: 0, y: 0, width: hw, height: hh }]);
+    syncHitWin();
     hitWin.setIgnoreMouseEvents(false);  // PERMANENT — never toggle
     if (isMac) hitWin.setFocusable(false);
     hitWin.showInactive();
-    // Linux WMs may reset skipTaskbar after showInactive — re-apply explicitly
-    if (isLinux) hitWin.setSkipTaskbar(true);
+    keepOutOfTaskbar(hitWin);
     if (isWin) {
       hitWin.setAlwaysOnTop(true, WIN_TOPMOST_LEVEL);
     }
@@ -1884,11 +1933,11 @@ if (!gotTheLock) {
   app.on("second-instance", () => {
     if (win) {
       win.showInactive();
-      if (isLinux) win.setSkipTaskbar(true);
+      keepOutOfTaskbar(win);
     }
     if (hitWin && !hitWin.isDestroyed()) {
       hitWin.showInactive();
-      if (isLinux) hitWin.setSkipTaskbar(true);
+      keepOutOfTaskbar(hitWin);
     }
     reapplyMacVisibility();
   });
@@ -1913,40 +1962,7 @@ if (!gotTheLock) {
     // Register global shortcut for toggling pet visibility
     registerToggleShortcut();
 
-    // Construct log monitors. We always instantiate them so toggling the
-    // agent on/off later can call start()/stop() without paying the require
-    // cost at click time. Whether we call .start() right now depends on the
-    // agent-gate snapshot — a user who disabled Codex at last shutdown
-    // shouldn't see its file watcher spin up on the next launch.
-    try {
-      const CodexLogMonitor = require("../agents/codex-log-monitor");
-      const codexAgent = require("../agents/codex");
-      _codexMonitor = new CodexLogMonitor(codexAgent, (sid, state, event, extra) => {
-        if (state === "codex-stuck") {
-          noteAgentActivity({ sessionId: sid, state, event, agentId: "codex" });
-          return;
-        }
-        const headless = extra && extra.headless === true;
-        const originator = extra && extra.originator || null;
-        if (state === "codex-permission") {
-          updateSession(sid, "notification", event, null, extra.cwd, null, null, null, "codex", null, false, null, originator);
-          noteAgentActivity({ sessionId: sid, state, event, agentId: "codex", headless: false });
-          showCodexNotifyBubble({
-            sessionId: sid,
-            command: (extra && extra.permissionDetail && extra.permissionDetail.command) || "",
-          });
-          return;
-        }
-        // headless subagent 的事件不触发通知弹窗
-        noteAgentActivity({ sessionId: sid, state, event, agentId: "codex", headless });
-        updateSession(sid, state, event, null, extra.cwd, null, null, null, "codex", null, headless, null, originator);
-      }, { classifier: _codexSubagentClassifier });
-      if (_isAgentEnabled(_settingsController.getSnapshot(), "codex")) {
-        _codexMonitor.start();
-      }
-    } catch (err) {
-      console.warn("Clawd: Codex log monitor not started:", err.message);
-    }
+    _agentRuntime.startCodexLogMonitor();
 
     try {
       const GeminiLogMonitor = require("../agents/gemini-log-monitor");
@@ -1983,7 +1999,7 @@ if (!gotTheLock) {
     _state.cleanup();
     _tick.cleanup();
     _mini.cleanup();
-    if (_codexMonitor) _codexMonitor.stop();
+    if (_agentRuntime) _agentRuntime.cleanup();
     if (_geminiMonitor) _geminiMonitor.stop();
     stopTopmostWatchdog();
     if (hwndRecoveryTimer) { clearTimeout(hwndRecoveryTimer); hwndRecoveryTimer = null; }

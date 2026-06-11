@@ -18,8 +18,13 @@ const MAX_TRACKED_FILES = 50;
 const MAX_RETIRED_TRACKED_FILES = 100;
 const MAX_PARTIAL_BYTES = 65536;
 const RECENT_DAY_DIR_CACHE_MS = 60 * 60 * 1000; // 1 hour
+// A rollout file is active if written within this window. Keep _poll's
+// pickup gate and _getActiveDayDirs aligned so slow Codex Desktop sessions
+// are not found by one path and dropped by the other.
+const ACTIVE_SESSION_WINDOW_MS = 5 * 60 * 1000;
 // 文件 mtime 早于 monitor 启动超过此阈值则视为历史会话，启用 backfill 模式
 const BACKFILL_GRACE_MS = 5000;
+const BACKFILL_SNAPSHOT_STATES = new Set(["thinking", "working", "codex-permission"]);
 
 class CodexLogMonitor {
   /**
@@ -40,6 +45,8 @@ class CodexLogMonitor {
     this._recentDayDirsCache = [];
     this._recentDayDirsCacheAt = 0;
     this._recentDayDirsDateKey = "";
+    this._activeDayDirsCache = null;
+    this._activeDayDirsCacheAt = 0;
     this._startedAtMs = Date.now();
   }
 
@@ -91,7 +98,7 @@ class CodexLogMonitor {
         if (!this._tracked.has(filePath)) {
           try {
             const mtime = fs.statSync(filePath).mtimeMs;
-            if (now - mtime > 120000) continue; // older than 2 min — completed session, skip
+            if (now - mtime > ACTIVE_SESSION_WINDOW_MS) continue; // completed session, skip
           } catch { continue; }
         }
         this._pollFile(filePath, file);
@@ -120,7 +127,66 @@ class CodexLogMonitor {
     // Fallback: include most recent existing day dirs to handle
     // clock/timezone drift and `codex resume` of older sessions
     for (const dir of this._getCachedRecentExistingDayDirs(7)) addDir(dir);
+    // Codex Desktop can keep writing to the original day directory for a
+    // long-lived conversation, so also rescue directories with recent mtime.
+    for (const dir of this._getActiveDayDirs()) addDir(dir);
     return dirs;
+  }
+
+  _getActiveDayDirs(withinMs = ACTIVE_SESSION_WINDOW_MS) {
+    const now = Date.now();
+    if (this._activeDayDirsCache && now - this._activeDayDirsCacheAt < 5000) {
+      return this._activeDayDirsCache;
+    }
+    const out = new Set();
+    let years;
+    try {
+      years = fs.readdirSync(this._baseDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && /^\d{4}$/.test(d.name))
+        .map((d) => d.name);
+    } catch {
+      this._activeDayDirsCache = [];
+      this._activeDayDirsCacheAt = now;
+      return [];
+    }
+    for (const y of years) {
+      const yPath = path.join(this._baseDir, y);
+      let months;
+      try {
+        months = fs.readdirSync(yPath, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && /^\d{2}$/.test(d.name))
+          .map((d) => d.name);
+      } catch { continue; }
+      for (const m of months) {
+        const mPath = path.join(yPath, m);
+        let days;
+        try {
+          days = fs.readdirSync(mPath, { withFileTypes: true })
+            .filter((d) => d.isDirectory() && /^\d{2}$/.test(d.name))
+            .map((d) => d.name);
+        } catch { continue; }
+        for (const d of days) {
+          const dPath = path.join(mPath, d);
+          let files;
+          try {
+            files = fs.readdirSync(dPath);
+          } catch { continue; }
+          for (const file of files) {
+            if (!file.startsWith("rollout-") || !file.endsWith(".jsonl")) continue;
+            try {
+              const mtime = fs.statSync(path.join(dPath, file)).mtimeMs;
+              if (now - mtime < withinMs) {
+                out.add(dPath);
+                break;
+              }
+            } catch {}
+          }
+        }
+      }
+    }
+    this._activeDayDirsCache = Array.from(out);
+    this._activeDayDirsCacheAt = now;
+    return this._activeDayDirsCache;
   }
 
   _getCachedRecentExistingDayDirs(limit = 7) {
@@ -210,6 +276,9 @@ class CodexLogMonitor {
         filePath,
         cwd: retired ? retired.cwd : "",
         sessionTitle: retired ? retired.sessionTitle : null,
+        originator: retired ? retired.originator : null,
+        codexOriginator: retired ? retired.codexOriginator : null,
+        codexSource: retired ? retired.codexSource : null,
         lastEventTime: Date.now(),
         lastState: retired ? retired.lastState : null,
         lastStateEvent: retired ? retired.lastStateEvent : null,
@@ -260,6 +329,11 @@ class CodexLogMonitor {
       if (!line.trim()) continue;
       this._processLine(line, tracked);
     }
+
+    if (tracked.backfilling) {
+      this._emitBackfillSnapshot(tracked);
+      tracked.backfilling = false;
+    }
   }
 
   _processLine(line, tracked) {
@@ -270,13 +344,6 @@ class CodexLogMonitor {
       return; // corrupted line, skip
     }
 
-    // Skip historical events that predate monitor start — prevents replay
-    // storms on app restart from driving stale state transitions
-    if (obj && typeof obj.timestamp === "string") {
-      const ts = Date.parse(obj.timestamp);
-      if (Number.isFinite(ts) && ts < this._startedAtMs - 1500) return;
-    }
-
     const type = obj.type;
     const payload = obj.payload;
     const subtype =
@@ -285,22 +352,32 @@ class CodexLogMonitor {
     // Build lookup key
     const key = subtype ? type + ":" + subtype : type;
 
-    // Extract CWD and originator from session_meta
-    if (type === "session_meta" && payload) {
-      tracked.cwd = payload.cwd || "";
-      if (payload.originator) tracked.originator = payload.originator;
-      // 通过 session_meta 的 source 字段判断 subagent 角色
-      const role = this._classifier.registerSession(tracked.sessionId, { sessionMeta: payload });
-      if (role === "subagent") tracked.isSubagent = true;
-      else if (role === "root") tracked.isSubagent = false;
+    // session_meta 里有后续 live 事件需要的来源信息，即使它本身是旧日志也要先保留。
+    if (type === "session_meta") {
+      this._applySessionMeta(payload, tracked);
     }
 
-    // Approval heuristic: exec_command_end or function_call_output means command finished —
-    // clear pending approval timer (these events are not in logEventMap)
-    if (key === "event_msg:exec_command_end" || key === "response_item:function_call_output") {
+    // Skip historical events that predate monitor start — prevents replay
+    // storms on app restart from driving stale state transitions
+    if (obj && typeof obj.timestamp === "string") {
+      const ts = Date.parse(obj.timestamp);
+      if (Number.isFinite(ts) && ts < this._startedAtMs - 1500) return;
+    }
+
+    // Approval heuristic: command output/end or guardian auto-review means
+    // the inferred shell approval prompt is no longer waiting on the user.
+    if (
+      key === "event_msg:exec_command_end"
+      || key === "response_item:function_call_output"
+      || this._isGuardianApprovalActivity(payload)
+    ) {
       if (tracked.approvalTimer) {
         clearTimeout(tracked.approvalTimer);
         tracked.approvalTimer = null;
+      }
+      tracked.pendingApprovalDetail = null;
+      if (tracked.backfilling && tracked.lastState === "codex-permission") {
+        tracked.lastState = "working";
       }
     }
 
@@ -309,6 +386,7 @@ class CodexLogMonitor {
     const state = map[key];
     if (state === undefined) return; // unmapped event, skip
     if (state === null) return; // explicitly ignored
+    tracked.lastStateEvent = key;
 
     // Track tool use per turn — reset on task_started, set on function_call
     if (key === "event_msg:task_started") {
@@ -332,8 +410,6 @@ class CodexLogMonitor {
       tracked.hadToolUse = false;
       tracked.lastState = resolved;
       if (tracked.backfilling) return;
-      tracked.hasEmittedState = true;
-      tracked.lastEventTime = Date.now();
       this._emitStateChange(tracked, resolved, key);
       return;
     }
@@ -344,39 +420,58 @@ class CodexLogMonitor {
     if (key === "response_item:function_call") {
       if (tracked.approvalTimer) clearTimeout(tracked.approvalTimer);
       const cmd = this._extractShellCommand(payload);
+      tracked.pendingApprovalDetail = cmd
+        ? { command: cmd, rawPayload: payload }
+        : null;
       if (cmd) {
         if (this._isExplicitApprovalRequest(payload)) {
-          const agentPid = this._resolveTrackedAgentPid(tracked);
-          tracked.lastEventTime = Date.now();
-          this._onStateChange(tracked.sessionId, "codex-permission", key, {
-            cwd: tracked.cwd,
-            sourcePid: agentPid,
-            agentPid,
-            permissionDetail: { command: cmd, rawPayload: payload },
+          tracked.lastState = "codex-permission";
+          if (tracked.backfilling) return;
+          this._emitStateChange(tracked, "codex-permission", key, {
+            permissionDetail: tracked.pendingApprovalDetail,
           });
+          return;
+        }
+        if (tracked.backfilling) {
+          tracked.lastState = "codex-permission";
           return;
         }
         tracked.approvalTimer = setTimeout(() => {
           tracked.approvalTimer = null;
-          const agentPid = this._resolveTrackedAgentPid(tracked);
-          tracked.lastEventTime = Date.now();
-          this._onStateChange(tracked.sessionId, "codex-permission", key, {
-            cwd: tracked.cwd,
-            sourcePid: agentPid,
-            agentPid,
-            permissionDetail: { command: cmd, rawPayload: payload },
+          tracked.lastState = "codex-permission";
+          this._emitStateChange(tracked, "codex-permission", key, {
+            permissionDetail: tracked.pendingApprovalDetail,
           });
         }, APPROVAL_HEURISTIC_MS);
       }
     }
 
+    // Backfill 时只更新内部状态，读完第一批历史内容后再按当前持续态补一次快照。
+    if (tracked.backfilling) {
+      tracked.lastState = state;
+      return;
+    }
+
     // Avoid spamming same state
     if (state === tracked.lastState && state === "working") return;
     tracked.lastState = state;
-    tracked.lastEventTime = Date.now();
-    if (tracked.backfilling) return;
-    tracked.hasEmittedState = true;
     this._emitStateChange(tracked, state, key);
+  }
+
+  _applySessionMeta(payload, tracked) {
+    if (!payload || typeof payload !== "object") return;
+    tracked.cwd = payload.cwd || "";
+    if (typeof payload.originator === "string" && payload.originator.trim()) {
+      tracked.originator = payload.originator.trim();
+      tracked.codexOriginator = payload.originator.trim();
+    }
+    if (typeof payload.source === "string" && payload.source.trim()) {
+      tracked.codexSource = payload.source.trim();
+    }
+    // 通过 session_meta 的 source 字段判断 subagent 角色
+    const role = this._classifier.registerSession(tracked.sessionId, { sessionMeta: payload });
+    if (role === "subagent") tracked.isSubagent = true;
+    else if (role === "root") tracked.isSubagent = false;
   }
 
   // Extract shell command from function_call payload
@@ -405,6 +500,12 @@ class CodexLogMonitor {
       if (typeof args.justification === "string" && args.justification.trim()) return true;
     } catch {}
     return false;
+  }
+
+  _isGuardianApprovalActivity(payload) {
+    if (!payload || typeof payload !== "object") return false;
+    if (payload.type !== "guardian_assessment") return false;
+    return payload.status === "in_progress" || payload.status === "approved";
   }
 
   // Extract UUID from rollout filename
@@ -487,6 +588,7 @@ class CodexLogMonitor {
   _emitStateChange(tracked, state, event, extra = null) {
     tracked.lastState = state;
     tracked.lastEventTime = Date.now();
+    tracked.hasEmittedState = true;
     const agentPid = this._resolveTrackedAgentPid(tracked);
     this._onStateChange(tracked.sessionId, state, event, {
       cwd: tracked.cwd,
@@ -496,11 +598,27 @@ class CodexLogMonitor {
       agentPid,
       sessionTitle: tracked.sessionTitle,
       originator: tracked.originator,
+      codexOriginator: tracked.codexOriginator,
+      codexSource: tracked.codexSource,
       ...(extra || {}),
       headless: this._isTrackedSubagent(tracked)
         ? true
         : (extra && Object.prototype.hasOwnProperty.call(extra, "headless") ? extra.headless : undefined),
     });
+  }
+
+  _emitBackfillSnapshot(tracked) {
+    const snapshotState = tracked.lastState;
+    if (!BACKFILL_SNAPSHOT_STATES.has(snapshotState)) return;
+    const extra = snapshotState === "codex-permission" && tracked.pendingApprovalDetail
+      ? { permissionDetail: tracked.pendingApprovalDetail }
+      : null;
+    this._emitStateChange(
+      tracked,
+      snapshotState,
+      tracked.lastStateEvent || "session_meta",
+      extra
+    );
   }
 
   // 按年龄淘汰追踪文件，优先淘汰从未发射过状态的文件
@@ -535,6 +653,8 @@ class CodexLogMonitor {
       isSubagent: tracked.isSubagent === true,
       agentPid: tracked.agentPid || null,
       originator: tracked.originator || null,
+      codexOriginator: tracked.codexOriginator || null,
+      codexSource: tracked.codexSource || null,
     });
     while (this._retiredTracked.size > MAX_RETIRED_TRACKED_FILES) {
       const oldest = this._retiredTracked.keys().next().value;

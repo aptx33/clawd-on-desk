@@ -1,11 +1,19 @@
 // Codex CLI agent configuration
-// Windows hooks completely disabled — uses JSONL log polling instead
+// Official hooks are primary; JSONL polling remains as fallback.
 
 module.exports = {
   id: "codex",
   name: "Codex CLI",
   processNames: { win: ["codex.exe"], mac: ["codex"], linux: ["codex"] },
-  eventSource: "log-poll",
+  eventSource: "hook+log-poll",
+  eventMap: {
+    SessionStart: "idle",
+    UserPromptSubmit: "thinking",
+    PreToolUse: "working",
+    PermissionRequest: "notification",
+    PostToolUse: "working",
+    Stop: "codex-turn-end",
+  },
   // JSONL record type:subtype → pet state mapping
   // ⚠️ Also duplicated in hooks/codex-remote-monitor.js (zero-dep requirement) — keep in sync
   logEventMap: {
@@ -13,6 +21,7 @@ module.exports = {
     "event_msg:task_started": "thinking",
     "event_msg:user_message": "thinking",
     "event_msg:agent_message": null, // text output only — working is reserved for function_call
+    "event_msg:guardian_assessment": "working", // Codex Desktop 自动审查/放行是工作态，不是等待人工审批
     "event_msg:exec_command_end": "working",
     "event_msg:patch_apply_end": "working",
     "event_msg:custom_tool_call_output": "working",
@@ -25,7 +34,7 @@ module.exports = {
   },
   capabilities: {
     httpHook: false,
-    permissionApproval: false,
+    permissionApproval: true,
     // Read-only "Got it" notification, not an approval prompt — kept
     // separate from permissionApproval so UI doesn't mislabel it.
     interactiveBubble: true,
@@ -37,5 +46,9 @@ module.exports = {
     filePattern: "rollout-*.jsonl",
     pollIntervalMs: 1500,
   },
+  hookConfig: {
+    configFormat: "codex-hooks-json",
+  },
+  stdinFormat: "codexHookJson",
   pidField: "codex_pid",
 };

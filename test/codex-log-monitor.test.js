@@ -314,10 +314,10 @@ describe("CodexLogMonitor", () => {
     monitor.start();
   });
 
-  it("should skip old files (>2min mtime)", (_, done) => {
+  it("should skip old files (>5min mtime)", (_, done) => {
     const testFile = path.join(dateDir, TEST_FILENAME);
     fs.writeFileSync(testFile, '{"type":"session_meta","payload":{"cwd":"/tmp"}}\n');
-    // Backdate mtime to 10 minutes ago
+    // Backdate mtime to 10 minutes ago — outside the active session window
     const oldTime = new Date(Date.now() - 600000);
     fs.utimesSync(testFile, oldTime, oldTime);
 
@@ -330,6 +330,161 @@ describe("CodexLogMonitor", () => {
       assert.strictEqual(called, false, "should not have processed old file");
       done();
     }, 300);
+  });
+
+  it("picks up slow Codex Desktop sessions and emits only live writes", (_, done) => {
+    const testFile = path.join(dateDir, TEST_FILENAME);
+    fs.writeFileSync(testFile, '{"type":"session_meta","payload":{"cwd":"/projects/slow"}}\n');
+    const recent = new Date(Date.now() - 3 * 60 * 1000);
+    fs.utimesSync(testFile, recent, recent);
+
+    const config = makeConfig(tmpDir);
+    const seen = [];
+    monitor = new CodexLogMonitor(config, (sid, state, event, extra) => {
+      seen.push({ state, cwd: extra.cwd });
+      if (state === "thinking") {
+        assert.deepStrictEqual(seen, [{ state: "thinking", cwd: "/projects/slow" }]);
+        done();
+      }
+    });
+    monitor.start();
+
+    setTimeout(() => {
+      fs.appendFileSync(testFile, '{"type":"event_msg","payload":{"type":"task_started"}}\n');
+    }, 200);
+  });
+
+  it("backfills historical completed turns silently, then emits live turns normally", (_, done) => {
+    const testFile = path.join(dateDir, TEST_FILENAME);
+    fs.writeFileSync(testFile, [
+      '{"type":"session_meta","payload":{"cwd":"/tmp"}}',
+      '{"type":"event_msg","payload":{"type":"task_started"}}',
+      '{"type":"response_item","payload":{"type":"function_call","name":"shell_command","arguments":"{\\"command\\":\\"ls\\"}"}}',
+      '{"type":"event_msg","payload":{"type":"exec_command_end"}}',
+      '{"type":"event_msg","payload":{"type":"task_complete"}}',
+    ].join("\n") + "\n");
+    const recent = new Date(Date.now() - 60 * 1000);
+    fs.utimesSync(testFile, recent, recent);
+
+    const config = makeConfig(tmpDir);
+    const seen = [];
+    monitor = new CodexLogMonitor(config, (sid, state) => {
+      seen.push(state);
+      if (state === "thinking") {
+        assert.deepStrictEqual(seen, ["thinking"]);
+        done();
+      }
+    });
+    monitor.start();
+
+    setTimeout(() => {
+      fs.appendFileSync(testFile, '{"type":"event_msg","payload":{"type":"task_started"}}\n');
+    }, 200);
+  });
+
+  it("emits the current thinking state once when attaching to a stale in-progress turn", (_, done) => {
+    const testFile = path.join(dateDir, TEST_FILENAME);
+    fs.writeFileSync(testFile, [
+      '{"type":"session_meta","payload":{"cwd":"/tmp"}}',
+      '{"type":"event_msg","payload":{"type":"task_started"}}',
+    ].join("\n") + "\n");
+    const recent = new Date(Date.now() - 60 * 1000);
+    fs.utimesSync(testFile, recent, recent);
+
+    const config = makeConfig(tmpDir);
+    const seen = [];
+    monitor = new CodexLogMonitor(config, (sid, state) => {
+      seen.push(state);
+    });
+    monitor.start();
+
+    setTimeout(() => {
+      assert.deepStrictEqual(seen, ["thinking"]);
+      done();
+    }, 250);
+  });
+
+  it("emits codex-permission before attention when attaching mid-turn to a stale pending shell call", (_, done) => {
+    const testFile = path.join(dateDir, TEST_FILENAME);
+    fs.writeFileSync(testFile, [
+      '{"type":"session_meta","payload":{"cwd":"/tmp"}}',
+      '{"type":"event_msg","payload":{"type":"task_started"}}',
+      '{"type":"response_item","payload":{"type":"function_call","name":"shell_command","arguments":"{\\"command\\":\\"echo hi\\"}"}}',
+    ].join("\n") + "\n");
+    const recent = new Date(Date.now() - 60 * 1000);
+    fs.utimesSync(testFile, recent, recent);
+
+    const config = makeConfig(tmpDir);
+    const seen = [];
+    monitor = new CodexLogMonitor(config, (sid, state) => {
+      seen.push(state);
+      if (state === "attention") {
+        assert.deepStrictEqual(seen, ["codex-permission", "attention"]);
+        done();
+      }
+    });
+    monitor.start();
+
+    setTimeout(() => {
+      fs.appendFileSync(testFile, '{"type":"event_msg","payload":{"type":"task_complete"}}\n');
+    }, 200);
+  });
+
+  it("uses stale Codex Desktop session_meta for later live events without replaying it", () => {
+    const testFile = path.join(dateDir, TEST_FILENAME);
+    fs.writeFileSync(testFile, JSON.stringify({
+      timestamp: new Date(Date.now() - 60 * 1000).toISOString(),
+      type: "session_meta",
+      payload: {
+        cwd: "/projects/foo",
+        originator: "Codex Desktop",
+        source: "vscode",
+      },
+    }) + "\n");
+
+    const config = makeConfig(tmpDir);
+    const events = [];
+    monitor = new CodexLogMonitor(config, (sid, state, event, extra) => {
+      events.push({ sid, state, event, extra });
+    });
+
+    monitor._pollFile(testFile, path.basename(testFile));
+    assert.strictEqual(events.length, 0, "old session_meta must not emit idle");
+
+    fs.appendFileSync(testFile, '{"type":"event_msg","payload":{"type":"task_started"}}\n');
+    monitor._pollFile(testFile, path.basename(testFile));
+
+    assert.strictEqual(events.length, 1);
+    assert.strictEqual(events[0].sid, EXPECTED_SID);
+    assert.strictEqual(events[0].state, "thinking");
+    assert.strictEqual(events[0].extra.cwd, "/projects/foo");
+    assert.strictEqual(events[0].extra.originator, "Codex Desktop");
+    assert.strictEqual(events[0].extra.codexOriginator, "Codex Desktop");
+    assert.strictEqual(events[0].extra.codexSource, "vscode");
+  });
+
+  it("preserves Codex Desktop metadata across tracker retirement and resume", () => {
+    const testFile = path.join(dateDir, TEST_FILENAME);
+    fs.writeFileSync(testFile, '{"type":"session_meta","payload":{"cwd":"/projects/foo","originator":"Codex Desktop","source":"vscode"}}\n');
+
+    const config = makeConfig(tmpDir);
+    const events = [];
+    monitor = new CodexLogMonitor(config, (sid, state, event, extra) => {
+      events.push({ state, extra });
+    });
+
+    monitor._pollFile(testFile, path.basename(testFile));
+    const tracked = monitor._tracked.get(testFile);
+    assert.ok(tracked);
+    monitor._retireTrackedFile(testFile, tracked);
+
+    fs.appendFileSync(testFile, '{"type":"event_msg","payload":{"type":"task_started"}}\n');
+    monitor._pollFile(testFile, path.basename(testFile));
+
+    assert.strictEqual(events.at(-1).state, "thinking");
+    assert.strictEqual(events.at(-1).extra.cwd, "/projects/foo");
+    assert.strictEqual(events.at(-1).extra.codexOriginator, "Codex Desktop");
+    assert.strictEqual(events.at(-1).extra.codexSource, "vscode");
   });
 
   it("should handle corrupted JSON lines gracefully", (_, done) => {
@@ -399,6 +554,50 @@ describe("CodexLogMonitor", () => {
       assert.ok(states.includes("working"));
       done();
     }, 3000);
+  });
+
+  it("should NOT emit codex-permission if guardian assessment starts before command end", (_, done) => {
+    const testFile = path.join(dateDir, TEST_FILENAME);
+    fs.writeFileSync(testFile, [
+      '{"type":"session_meta","payload":{"cwd":"/tmp"}}',
+      '{"type":"response_item","payload":{"type":"function_call","name":"shell_command","arguments":"{\\"command\\":\\"npm run build\\"}"}}',
+      '{"type":"event_msg","payload":{"type":"guardian_assessment","status":"in_progress"}}',
+    ].join("\n") + "\n");
+
+    const config = makeConfig(tmpDir);
+    const states = [];
+    monitor = new CodexLogMonitor(config, (sid, state) => {
+      states.push(state);
+    });
+    monitor.start();
+
+    setTimeout(() => {
+      assert.ok(!states.includes("codex-permission"), "should not emit permission while auto-review is active");
+      assert.ok(states.includes("working"));
+      done();
+    }, 3000);
+  });
+
+  it("should return to working when guardian approves after an explicit permission signal", (_, done) => {
+    const testFile = path.join(dateDir, TEST_FILENAME);
+    fs.writeFileSync(testFile, [
+      '{"type":"session_meta","payload":{"cwd":"/tmp"}}',
+      '{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\\"cmd\\":\\"npm run build\\",\\"sandbox_permissions\\":\\"require_escalated\\",\\"justification\\":\\"needs local build\\"}"}}',
+    ].join("\n") + "\n");
+
+    const config = makeConfig(tmpDir);
+    const states = [];
+    monitor = new CodexLogMonitor(config, (sid, state) => {
+      states.push(state);
+      if (state === "codex-permission") {
+        fs.appendFileSync(testFile, '{"type":"event_msg","payload":{"type":"guardian_assessment","status":"approved"}}\n');
+      }
+      if (state === "working" && states.includes("codex-permission")) {
+        assert.deepStrictEqual(states, ["idle", "codex-permission", "working"]);
+        done();
+      }
+    });
+    monitor.start();
   });
 
   it("should NOT emit codex-permission for non-shell function calls", (_, done) => {

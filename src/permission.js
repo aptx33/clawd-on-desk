@@ -4,6 +4,7 @@
 const { BrowserWindow, globalShortcut } = require("electron");
 const path = require("path");
 const http = require("http");
+const { keepOutOfTaskbar } = require("./taskbar");
 const {
   CLAWD_SERVER_HEADER,
   CLAWD_SERVER_ID,
@@ -168,6 +169,20 @@ const PASSTHROUGH_TOOLS = new Set([
   "TaskCreate", "TaskUpdate", "TaskGet", "TaskList", "TaskStop", "TaskOutput",
 ]);
 
+function addPendingPermission(permEntry) {
+  pendingPermissions.push(permEntry);
+  syncPermissionShortcuts();
+  return permEntry;
+}
+
+function removePendingPermission(permEntry) {
+  const idx = pendingPermissions.indexOf(permEntry);
+  if (idx === -1) return false;
+  pendingPermissions.splice(idx, 1);
+  syncPermissionShortcuts();
+  return true;
+}
+
 // ── Permission hotkeys (Ctrl+Shift+Y = Allow, Ctrl+Shift+N = Deny) ──
 const HOTKEY_ALLOW = "CommandOrControl+Shift+Y";
 const HOTKEY_DENY  = "CommandOrControl+Shift+N";
@@ -324,8 +339,7 @@ function showPermissionBubble(permEntry) {
 
   repositionBubbles();
   bub.showInactive();
-  // Linux WMs may reset skipTaskbar after showInactive — re-apply explicitly
-  if (isLinux) bub.setSkipTaskbar(true);
+  keepOutOfTaskbar(bub);
   // macOS: apply after showInactive() — it resets NSWindowCollectionBehavior
   ctx.reapplyMacVisibility();
 
@@ -405,9 +419,22 @@ function resolvePermissionEntry(permEntry, behavior, message) {
   // Guard: client may have disconnected
   if (!res || res.writableEnded || res.destroyed) return;
 
+  if (behavior === "no-decision") {
+    if (permEntry.isCodex) sendCodexNoDecisionResponse(res, message || "permission-dismissed");
+    else {
+      try { res.destroy(); } catch {}
+    }
+    return;
+  }
+
   if (permEntry.isElicitation) {
     sendPermissionResponse(res, "deny", null, "Elicitation");
     ctx.focusTerminalForSession(permEntry.sessionId);
+    return;
+  }
+
+  if (permEntry.isCodex) {
+    sendCodexPermissionResponse(res, behavior === "deny" ? { behavior: "deny", message } : { behavior: "allow" });
     return;
   }
 
@@ -509,6 +536,43 @@ function sendPermissionResponse(res, decisionOrBehavior, message, hookEventName 
   res.end(responseBody);
 }
 
+function buildCodexPermissionResponseBody(decisionOrBehavior, message) {
+  const source = typeof decisionOrBehavior === "string"
+    ? { behavior: decisionOrBehavior, message }
+    : (decisionOrBehavior && typeof decisionOrBehavior === "object" ? decisionOrBehavior : null);
+  const behavior = source && source.behavior === "deny" ? "deny" : (source && source.behavior === "allow" ? "allow" : null);
+  if (!behavior) return "{}";
+  const decision = { behavior };
+  if (behavior === "deny" && typeof source.message === "string" && source.message) decision.message = source.message;
+  return JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PermissionRequest",
+      decision,
+    },
+  });
+}
+
+function sendCodexNoDecisionResponse(res, reason = "") {
+  if (!res || res.writableEnded || res.destroyed || res.headersSent) return false;
+  if (reason) permLog(`codex no-decision: ${reason}`);
+  res.writeHead(204, { [CLAWD_SERVER_HEADER]: CLAWD_SERVER_ID });
+  res.end();
+  return true;
+}
+
+function sendCodexPermissionResponse(res, decisionOrBehavior, message) {
+  if (!res || res.writableEnded || res.destroyed || res.headersSent) return false;
+  const responseBody = buildCodexPermissionResponseBody(decisionOrBehavior, message);
+  if (responseBody === "{}") return sendCodexNoDecisionResponse(res, "invalid decision");
+  permLog(`codex response: ${responseBody}`);
+  res.writeHead(200, {
+    "Content-Type": "application/json",
+    [CLAWD_SERVER_HEADER]: CLAWD_SERVER_ID,
+  });
+  res.end(responseBody);
+  return true;
+}
+
 function handleBubbleHeight(event, height) {
   const senderWin = BrowserWindow.fromWebContents(event.sender);
   const perm = pendingPermissions.find(p => p.bubble === senderWin);
@@ -530,6 +594,15 @@ function handleDecide(event, behavior) {
   }
   if (perm.isAgentNotify) {
     resolvePermissionEntry(perm, behavior === "agent-focus" ? "agent-focus" : "agent-dismiss");
+    return;
+  }
+  if (perm.isCodex) {
+    if (behavior === "allow" || behavior === "deny") {
+      resolvePermissionEntry(perm, behavior);
+      return;
+    }
+    resolvePermissionEntry(perm, "no-decision", `Unsupported Codex bubble action: ${String(behavior)}`);
+    if (behavior === "deny-and-focus") ctx.focusTerminalForSession(perm.sessionId);
     return;
   }
   // opencode "Always" button — map to reply="always" via resolvePermissionEntry
@@ -771,6 +844,7 @@ return {
   showPermissionBubble, resolvePermissionEntry,
   sendPermissionResponse, repositionBubbles, permLog,
   pendingPermissions, PASSTHROUGH_TOOLS,
+  addPendingPermission, removePendingPermission,
   handleBubbleHeight, handleDecide, cleanup,
   showCodexNotifyBubble, clearCodexNotifyBubbles,
   showAgentNotifyBubble, clearAgentNotifyBubbles,

@@ -11,6 +11,8 @@ const SERVER_PORTS = Array.from({ length: SERVER_PORT_COUNT }, (_, i) => DEFAULT
 const STATE_PATH = "/state";
 const PERMISSION_PATH = "/permission";
 const RUNTIME_CONFIG_PATH = path.join(os.homedir(), ".clawd", "runtime.json");
+const DEFAULT_HOOK_HTTP_TIMEOUT_MS = 100;
+const REMOTE_HOOK_HTTP_TIMEOUT_MS = 5000;
 
 function normalizePort(value) {
   const port = Number(value);
@@ -140,6 +142,29 @@ function isClawdResponse(res, body) {
   }
 }
 
+function isRemoteHookMode(options = {}) {
+  if (options.remote === true) return true;
+  if (options.remote === false) return false;
+  const env = options.env || process.env;
+  const value = env && env.CLAWD_REMOTE;
+  if (!value) return false;
+  return !/^(0|false)$/i.test(String(value));
+}
+
+function normalizeHookHttpTimeout(value, fallback, options = {}) {
+  const n = Number(value);
+  const requested = Number.isFinite(n) && n > 0 ? n : fallback;
+  return isRemoteHookMode(options) ? Math.max(requested, REMOTE_HOOK_HTTP_TIMEOUT_MS) : requested;
+}
+
+function getStatePostTimeoutMs(options = {}) {
+  return normalizeHookHttpTimeout(options.timeoutMs, DEFAULT_HOOK_HTTP_TIMEOUT_MS, options);
+}
+
+function getPermissionProbeTimeoutMs(options = {}) {
+  return normalizeHookHttpTimeout(options.probeTimeoutMs, DEFAULT_HOOK_HTTP_TIMEOUT_MS, options);
+}
+
 function probePort(port, timeoutMs, callback, options = {}) {
   const httpGet = options.httpGet || http.get;
   const req = httpGet(
@@ -225,7 +250,7 @@ function discoverClawdPort(options, callback) {
 }
 
 function postStateToRunningServer(body, options, callback) {
-  const timeoutMs = options && options.timeoutMs ? options.timeoutMs : 100;
+  const timeoutMs = getStatePostTimeoutMs(options || {});
   const payload = typeof body === "string" ? body : JSON.stringify(body);
   const { direct, fallback } = splitPortCandidates(options && options.preferredPort, options);
   const probe = options && options.probePort ? options.probePort : probePort;
@@ -272,6 +297,65 @@ function postStateToRunningServer(body, options, callback) {
   };
 
   tryDirect();
+}
+
+function postPermissionToPort(port, payload, timeoutMs, callback, options = {}) {
+  const httpRequest = options.httpRequest || http.request;
+  let settled = false;
+  const finish = (ok, responseBody = "", statusCode = 0) => {
+    if (settled) return;
+    settled = true;
+    callback(ok, port, responseBody, statusCode);
+  };
+
+  const req = httpRequest(
+    {
+      hostname: "127.0.0.1",
+      port,
+      path: PERMISSION_PATH,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload),
+      },
+      timeout: timeoutMs,
+    },
+    (res) => {
+      let responseBody = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        if (responseBody.length < 262144) responseBody += chunk;
+      });
+      res.on("end", () => {
+        finish(readHeader(res, CLAWD_SERVER_HEADER) === CLAWD_SERVER_ID, responseBody, res.statusCode || 0);
+      });
+    }
+  );
+
+  req.on("error", () => finish(false));
+  req.on("timeout", () => {
+    req.destroy();
+    finish(false);
+  });
+  req.end(payload);
+}
+
+function postPermissionToRunningServer(body, options, callback) {
+  const timeoutMs = options && options.timeoutMs ? options.timeoutMs : 590000;
+  const probeTimeoutMs = getPermissionProbeTimeoutMs(options || {});
+  const payload = typeof body === "string" ? body : JSON.stringify(body);
+  const discover = options && options.discoverClawdPort ? options.discoverClawdPort : discoverClawdPort;
+  const post = options && options.postPermissionToPort ? options.postPermissionToPort : postPermissionToPort;
+
+  discover({ ...options, timeoutMs: probeTimeoutMs }, (port) => {
+    if (!port) {
+      callback(false, null, "", 0);
+      return;
+    }
+    post(port, payload, timeoutMs, (ok, confirmedPort, responseBody, statusCode) => {
+      callback(ok, confirmedPort, responseBody, statusCode);
+    }, options);
+  });
 }
 
 /**
@@ -362,6 +446,8 @@ module.exports = {
   clearRuntimeConfig,
   discoverClawdPort,
   getPortCandidates,
+  postPermissionToPort,
+  postPermissionToRunningServer,
   postStateToRunningServer,
   probePort,
   readHostPrefix,

@@ -19,7 +19,7 @@
 const fs = require("fs");
 const path = require("path");
 
-const CURRENT_VERSION = 1;
+const CURRENT_VERSION = 2;
 
 // ── Schema ──
 // Each field has: type, default OR defaultFactory, optional enum/normalize/validate.
@@ -113,8 +113,8 @@ const SCHEMA = {
   },
   quotaShowCursor: { type: "boolean", default: true },
   quotaShowCodex: { type: "boolean", default: true },
-  quotaShowAntigravity: { type: "boolean", default: true },
-  quotaShowGemini: { type: "boolean", default: true },
+  quotaShowAntigravity: { type: "boolean", default: false },
+  quotaShowGemini: { type: "boolean", default: false },
 };
 
 const SCHEMA_KEYS = Object.freeze(Object.keys(SCHEMA));
@@ -189,6 +189,11 @@ function migrate(raw) {
     out.positionSaved =
       (typeof out.x === "number" && out.x !== 0) ||
       (typeof out.y === "number" && out.y !== 0);
+  }
+  if (out.version < 2) {
+    out.quotaShowAntigravity = false;
+    out.quotaShowGemini = false;
+    out.version = 2;
   }
   // Future migrations slot in here as `if (out.version < N) { ... out.version = N }`.
   return out;

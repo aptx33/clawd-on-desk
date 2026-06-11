@@ -336,6 +336,25 @@ function pickDisplayHint(state, existing, incoming) {
 
 // ── Session management ──
 function updateSession(sessionId, state, event, sourcePid, cwd, editor, pidChain, agentPid, agentId, host, headless, displayHint, originator) {
+  let incomingAssistantLastOutput = null;
+  let incomingAssistantLastOutputTruncated = false;
+  let incomingSessionTitle = null;
+  if (sourcePid && typeof sourcePid === "object" && !Array.isArray(sourcePid)) {
+    const opts = sourcePid;
+    sourcePid = opts.sourcePid || null;
+    cwd = opts.cwd || "";
+    editor = opts.editor || null;
+    pidChain = opts.pidChain || null;
+    agentPid = opts.agentPid || null;
+    agentId = opts.agentId || null;
+    host = opts.host || null;
+    headless = opts.headless === true;
+    displayHint = Object.prototype.hasOwnProperty.call(opts, "displayHint") ? opts.displayHint : undefined;
+    originator = opts.originator || opts.codexOriginator || null;
+    incomingAssistantLastOutput = opts.assistantLastOutput || null;
+    incomingAssistantLastOutputTruncated = opts.assistantLastOutputTruncated === true;
+    incomingSessionTitle = opts.sessionTitle || null;
+  }
   if (startupRecoveryActive) {
     startupRecoveryActive = false;
     if (startupRecoveryTimer) { clearTimeout(startupRecoveryTimer); startupRecoveryTimer = null; }
@@ -356,11 +375,28 @@ function updateSession(sessionId, state, event, sourcePid, cwd, editor, pidChain
   const srcHost = host || (existing && existing.host) || null;
   const srcHeadless = headless || (existing && existing.headless) || false;
   const srcOriginator = originator || (existing && existing.originator) || null;
+  const srcSessionTitle = incomingSessionTitle || (existing && existing.sessionTitle) || null;
+  const srcAssistantLastOutput = incomingAssistantLastOutput || null;
+  const srcAssistantLastOutputTruncated = !!(srcAssistantLastOutput && incomingAssistantLastOutputTruncated === true);
 
   const pidReachable = existing ? existing.pidReachable :
     (srcAgentPid ? isProcessAlive(srcAgentPid) : (srcPid ? isProcessAlive(srcPid) : false));
 
-  const base = { sourcePid: srcPid, cwd: srcCwd, editor: srcEditor, pidChain: srcPidChain, agentPid: srcAgentPid, agentId: srcAgentId, host: srcHost, headless: srcHeadless, pidReachable, originator: srcOriginator };
+  const base = {
+    sourcePid: srcPid,
+    cwd: srcCwd,
+    editor: srcEditor,
+    pidChain: srcPidChain,
+    agentPid: srcAgentPid,
+    agentId: srcAgentId,
+    host: srcHost,
+    headless: srcHeadless,
+    pidReachable,
+    originator: srcOriginator,
+    sessionTitle: srcSessionTitle,
+    assistantLastOutput: srcAssistantLastOutput,
+    assistantLastOutputTruncated: srcAssistantLastOutputTruncated,
+  };
 
   // Evict oldest session if at capacity and this is a new session
   if (!existing && sessions.size >= MAX_SESSIONS) {

@@ -50,6 +50,7 @@ function animateWindowX(targetX, durationMs) {
       ctx.win.setBounds({ x, y: snapY, width: snapW, height: snapH });
     } catch { peekAnimTimer = null; isAnimating = false; return; }
     ctx.syncHitWin();
+    syncContainedClip();
     // Throttle bubble reposition to every 3rd frame (~20fps) — visually identical, less overhead
     if (ctx.bubbleFollowPet && ctx.pendingPermissions.length && (++frameCount % 3 === 0 || t >= 1)) ctx.repositionBubbles();
     if (t < 1) {
@@ -86,6 +87,7 @@ function animateWindowParabola(targetX, targetY, durationMs, onDone) {
       ctx.win.setPosition(x, y);
     } catch { peekAnimTimer = null; isAnimating = false; if (onDone) onDone(); return; }
     ctx.syncHitWin();
+    syncContainedClip();
     // Throttle bubble reposition to every 3rd frame (~20fps) — visually identical, less overhead
     if (ctx.bubbleFollowPet && ctx.pendingPermissions.length && (++frameCount % 3 === 0 || t >= 1)) ctx.repositionBubbles();
     if (t < 1) {
@@ -97,6 +99,41 @@ function animateWindowParabola(targetX, targetY, durationMs, onDone) {
     }
   };
   step();
+}
+
+function seamBoundary(wa, yMid, edge) {
+  const displays = screen.getAllDisplays();
+  const cx = wa.x + wa.width / 2;
+  const cy = wa.y + wa.height / 2;
+  const local = displays.find((d) =>
+    cx >= d.workArea.x && cx <= d.workArea.x + d.workArea.width &&
+    cy >= d.workArea.y && cy <= d.workArea.y + d.workArea.height);
+  const lb = local ? local.bounds : wa;
+  const seam = edge === "right" ? lb.x + lb.width : lb.x;
+  const overlapsY = (d) => Number.isFinite(yMid) && yMid >= d.bounds.y && yMid <= d.bounds.y + d.bounds.height;
+  const hasNeighbour = displays.some((d) => {
+    if (d === local || !overlapsY(d)) return false;
+    const dEdge = edge === "right" ? d.bounds.x : d.bounds.x + d.bounds.width;
+    return Math.abs(dEdge - seam) <= 4;
+  });
+  return hasNeighbour ? seam : null;
+}
+
+let containedBoundary = null;
+
+function syncContainedClip() {
+  if (!ctx.win || ctx.win.isDestroyed()) return;
+  if (!miniMode || containedBoundary == null) {
+    ctx.sendToRenderer("mini-clip", null);
+    return;
+  }
+  const bounds = ctx.win.getBounds();
+  if (!bounds.width) return;
+  const fraction = (containedBoundary - bounds.x) / bounds.width;
+  ctx.sendToRenderer("mini-clip", {
+    fraction: Math.max(0, Math.min(1, fraction)),
+    edge: miniEdge,
+  });
 }
 
 // Shared X-position formula for mini mode (eliminates duplication across 4+ call sites)
@@ -164,6 +201,8 @@ function enterMiniMode(wa, viaMenu, edge) {
   const size = _getSize();
   currentMiniX = calcMiniX(wa, size);
   miniSnap = { y: bounds.y, width: size.width, height: size.height };
+  containedBoundary = seamBoundary(wa, bounds.y + size.height / 2, miniEdge);
+  syncContainedClip();
 
   ctx.stopWakePoll();
 
@@ -176,22 +215,29 @@ function enterMiniMode(wa, viaMenu, edge) {
   const enterSvgState = ctx.doNotDisturb ? "mini-enter-sleep" : "mini-enter";
 
   if (viaMenu) {
-    const displays = screen.getAllDisplays();
+    const adjacent = containedBoundary != null;
     let jumpTarget;
-    if (miniEdge === "right") {
-      let maxRight = 0;
-      for (const d of displays) maxRight = Math.max(maxRight, d.bounds.x + d.bounds.width);
-      jumpTarget = maxRight;
+    if (adjacent) {
+      jumpTarget = currentMiniX;
     } else {
-      let minLeft = Infinity;
-      for (const d of displays) minLeft = Math.min(minLeft, d.bounds.x);
-      jumpTarget = minLeft - size.width;
+      const displays = screen.getAllDisplays();
+      if (miniEdge === "right") {
+        let maxRight = 0;
+        for (const d of displays) maxRight = Math.max(maxRight, d.bounds.x + d.bounds.width);
+        jumpTarget = maxRight;
+      } else {
+        let minLeft = Infinity;
+        for (const d of displays) minLeft = Math.min(minLeft, d.bounds.x);
+        jumpTarget = minLeft - size.width;
+      }
     }
     animateWindowParabola(jumpTarget, bounds.y, JUMP_DURATION, () => {
       ctx.applyState(enterSvgState);
       miniTransitionTimer = setTimeout(() => {
         miniSnap = { y: bounds.y, width: size.width, height: size.height };
         ctx.win.setBounds({ x: currentMiniX, y: miniSnap.y, width: miniSnap.width, height: miniSnap.height });
+        ctx.syncHitWin();
+        syncContainedClip();
         miniTransitionTimer = setTimeout(() => {
           miniTransitioning = false;
           ctx.applyState(ctx.doNotDisturb ? "mini-sleep" : "mini-idle");
@@ -236,6 +282,8 @@ function exitMiniMode() {
   animateWindowParabola(clamped.x, clamped.y, JUMP_DURATION, () => {
     miniMode = false;
     miniTransitioning = false;
+    containedBoundary = null;
+    ctx.sendToRenderer("mini-clip", null);
     ctx.sendToRenderer("mini-mode-change", false);
     ctx.sendToHitWin("hit-state-sync", { miniMode: false });
     ctx.buildContextMenu();
@@ -275,11 +323,14 @@ function enterMiniViaMenu() {
 
   ctx.applyState("mini-crabwalk");
 
+  const adjacent = seamBoundary(wa, bounds.y + size.height / 2, edge) != null;
   let edgeX;
   if (edge === "right") {
-    edgeX = wa.x + wa.width - size.width + Math.round(size.width * 0.25);
+    edgeX = adjacent
+      ? wa.x + wa.width - size.width
+      : wa.x + wa.width - size.width + Math.round(size.width * 0.25);
   } else {
-    edgeX = wa.x - Math.round(size.width * 0.25);
+    edgeX = adjacent ? wa.x : wa.x - Math.round(size.width * 0.25);
   }
   const walkDist = Math.abs(bounds.x - edgeX);
   const walkDuration = walkDist / CRABWALK_SPEED;
@@ -288,6 +339,15 @@ function enterMiniViaMenu() {
   miniTransitionTimer = setTimeout(() => {
     enterMiniMode(wa, true, edge);
   }, walkDuration + 50);
+}
+
+function refreshContainedBoundary(wa, yMid) {
+  containedBoundary = seamBoundary(wa, yMid, miniEdge);
+}
+
+function getContainedSeam() {
+  if (containedBoundary == null) return null;
+  return { boundary: containedBoundary, edge: miniEdge };
 }
 
 function handleDisplayChange() {
@@ -300,6 +360,8 @@ function handleDisplayChange() {
   const clampedY = Math.max(wa.y, Math.min(snapY, wa.y + wa.height - size.height));
   miniSnap = { y: clampedY, width: size.width, height: size.height };
   ctx.win.setBounds({ x: currentMiniX, y: clampedY, width: size.width, height: size.height });
+  refreshContainedBoundary(wa, clampedY + size.height / 2);
+  syncContainedClip();
 }
 
 function handleResize(sizeKey) {
@@ -311,6 +373,8 @@ function handleResize(sizeKey) {
   const clampedY = Math.max(wa.y, Math.min(y, wa.y + wa.height - size.height));
   miniSnap = { y: clampedY, width: size.width, height: size.height };
   ctx.win.setBounds({ x: currentMiniX, y: clampedY, width: size.width, height: size.height });
+  refreshContainedBoundary(wa, clampedY + size.height / 2);
+  syncContainedClip();
   return true;
 }
 
@@ -323,6 +387,10 @@ function restoreFromPrefs(prefs, size) {
   const startY = Math.max(wa.y, Math.min(prefs.y, wa.y + wa.height - size.height));
   miniSnap = { y: startY, width: size.width, height: size.height };
   miniMode = true;
+  miniTransitioning = false;
+  miniSleepPeeked = false;
+  miniPeeked = false;
+  refreshContainedBoundary(wa, startY + size.height / 2);
   return { x: currentMiniX, y: startY };
 }
 
@@ -348,7 +416,7 @@ return {
   enterMiniMode, exitMiniMode, enterMiniViaMenu,
   miniPeekIn, miniPeekOut, checkMiniModeSnap, cancelMiniTransition,
   animateWindowX, animateWindowParabola,
-  refreshTheme,
+  refreshTheme, syncContainedClip, getContainedSeam,
   handleDisplayChange, handleResize, restoreFromPrefs,
   getMiniMode, getMiniEdge, getMiniTransitioning, getMiniSleepPeeked, setMiniSleepPeeked, getMiniPeeked, setMiniPeeked,
   getIsAnimating, getPreMiniX, getPreMiniY, getCurrentMiniX, getMiniSnap,

@@ -318,9 +318,15 @@ function _extractProject(account) {
   return m ? m[1] : "";
 }
 
+function _isCpaAuthEnabled(file) {
+  if (!file || typeof file !== "object") return false;
+  if (file.disabled === true || file.enabled === false) return false;
+  return String(file.status || "").toLowerCase() !== "disabled";
+}
+
 async function fetchFullCpaData(managementKey) {
   const authData = await fetchCpaAuthFiles(managementKey);
-  const files = authData?.files || [];
+  const files = (authData?.files || []).filter(_isCpaAuthEnabled);
   const codexFiles = files.filter((f) => f.provider === "codex");
   const antigravityFiles = files.filter((f) => f.provider === "antigravity");
   const geminiFiles = files.filter((f) => f.provider === "gemini-cli");
@@ -543,4 +549,5 @@ module.exports = initQuota;
 module.exports.__test = {
   _buildAntigravityGroups,
   _isAgQuotaExhausted,
+  _isCpaAuthEnabled,
 };

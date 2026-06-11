@@ -3,6 +3,7 @@
 // Reactions are triggered via IPC from main (relayed from hit window).
 
 const container = document.getElementById("pet-container");
+const clipLayer = document.getElementById("pet-clip");
 let clawdEl = document.getElementById("clawd");
 let pendingNext = null;
 
@@ -194,7 +195,26 @@ window.electronAPI.onMiniModeChange((enabled, edge) => {
   } else {
     removeGlyphFlipCompensation(clawdEl);
   }
+  if (!enabled) applyMiniClip(null);
 });
+
+function applyMiniClip(info) {
+  if (!clipLayer) return;
+  if (!info || !Number.isFinite(info.fraction)) {
+    clipLayer.style.clipPath = "";
+    return;
+  }
+  const f = Math.max(0, Math.min(1, info.fraction));
+  if (info.edge === "left") {
+    clipLayer.style.clipPath = `inset(0 0 0 ${f * 100}%)`;
+  } else {
+    clipLayer.style.clipPath = `inset(0 ${(1 - f) * 100}% 0 0)`;
+  }
+}
+
+if (window.electronAPI && typeof window.electronAPI.onMiniClip === "function") {
+  window.electronAPI.onMiniClip(applyMiniClip);
+}
 
 // Counter-flip asymmetric pixel-art glyphs (Zzz) inside SVG defs so they
 // render correctly when the container has scaleX(-1). Only the glyph shape

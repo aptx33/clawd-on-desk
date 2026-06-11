@@ -14,9 +14,17 @@ html, body {
   background: transparent;
 }
 
+#pet-clip,
 #pet-container {
   width: 100%;
   height: 100%;
+}
+
+#pet-clip {
+  overflow: hidden;
+}
+
+#pet-container {
   display: flex;
   align-items: center;
   justify-content: center;

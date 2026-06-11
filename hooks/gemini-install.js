@@ -98,7 +98,15 @@ function registerGeminiHooks(options = {}) {
   }
 
   if (added > 0 || changed) {
-    writeJsonAtomic(settingsPath, settings);
+    try {
+      writeJsonAtomic(settingsPath, settings);
+    } catch (err) {
+      if (!options.settingsPath && (err.code === "EACCES" || err.code === "EPERM")) {
+        if (!options.silent) console.log(`Gemini hooks not writable (${err.code}) — skipping hook registration.`);
+        return { added: 0, skipped: 0, updated: 0 };
+      }
+      throw err;
+    }
   }
 
   if (!options.silent) {

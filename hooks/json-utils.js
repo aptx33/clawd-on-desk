@@ -5,6 +5,12 @@
 const fs = require("fs");
 const path = require("path");
 
+function isAbsoluteCommandToken(token) {
+  if (typeof token !== "string" || !token) return false;
+  if (path.isAbsolute(token)) return true;
+  return /^[A-Za-z]:[\\/]/.test(token) || token.startsWith("\\\\");
+}
+
 /**
  * Atomically write a JS object as pretty JSON. Writes to a sibling tmp file
  * then renames into place so concurrent readers never see a half-written
@@ -36,6 +42,22 @@ function asarUnpackedPath(p) {
   return p.replace("app.asar/", "app.asar.unpacked/");
 }
 
+function quoteHookCommandArg(value) {
+  return `"${String(value).replace(/"/g, '\\"')}"`;
+}
+
+function formatNodeHookCommand(nodeBin, scriptPath, options = {}) {
+  const platform = options.platform || process.platform;
+  const args = Array.isArray(options.args) ? options.args : [];
+  const command = [nodeBin, scriptPath, ...args].map(quoteHookCommandArg).join(" ");
+  if (platform !== "win32") return command;
+
+  const wrapper = options.windowsWrapper || "powershell";
+  if (wrapper === "cmd") return `cmd /d /s /c "${command}"`;
+  if (wrapper === "none") return command;
+  return `& ${command}`;
+}
+
 /**
  * Extract the existing absolute node binary path from hook commands that
  * contain `marker` (e.g. "cursor-hook.js").  Scans settings.hooks for
@@ -50,35 +72,36 @@ function asarUnpackedPath(p) {
  * @returns {string|null}
  */
 function extractExistingNodeBin(settings, marker, options) {
-  if (!settings || !settings.hooks) return null;
-  const nested = options && options.nested;
-
-  for (const entries of Object.values(settings.hooks)) {
-    if (!Array.isArray(entries)) continue;
-    for (const entry of entries) {
-      if (!entry || typeof entry !== "object") continue;
-
-      // Collect candidate command strings
-      const cmds = [];
-      if (nested && Array.isArray(entry.hooks)) {
-        for (const h of entry.hooks) {
-          if (h && typeof h.command === "string") cmds.push(h.command);
-        }
-      }
-      if (typeof entry.command === "string") cmds.push(entry.command);
-
-      for (const cmd of cmds) {
-        if (!cmd.includes(marker)) continue;
-        const qi = cmd.indexOf('"');
-        if (qi === -1) continue;
-        const qe = cmd.indexOf('"', qi + 1);
-        if (qe === -1) continue;
-        const first = cmd.substring(qi + 1, qe);
-        if (!first.includes(marker) && first.startsWith("/")) return first;
-      }
+  const commands = findHookCommands(settings, marker, options);
+  for (const cmd of commands) {
+    const matches = cmd.matchAll(/"([^"]+)"/g);
+    for (const match of matches) {
+      const token = match && match[1];
+      if (!token || token.includes(marker)) continue;
+      if (isAbsoluteCommandToken(token)) return token;
     }
   }
   return null;
 }
 
-module.exports = { writeJsonAtomic, asarUnpackedPath, extractExistingNodeBin };
+function findHookCommands(settings, marker, options) {
+  if (!settings || !settings.hooks || typeof marker !== "string" || !marker) return [];
+  const nested = options && options.nested;
+  const commands = [];
+
+  for (const entries of Object.values(settings.hooks)) {
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object") continue;
+      if (nested && Array.isArray(entry.hooks)) {
+        for (const h of entry.hooks) {
+          if (h && typeof h.command === "string" && h.command.includes(marker)) commands.push(h.command);
+        }
+      }
+      if (typeof entry.command === "string" && entry.command.includes(marker)) commands.push(entry.command);
+    }
+  }
+  return commands;
+}
+
+module.exports = { writeJsonAtomic, asarUnpackedPath, extractExistingNodeBin, findHookCommands, formatNodeHookCommand };
