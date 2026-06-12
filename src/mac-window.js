@@ -139,7 +139,7 @@ function delegateWindowToStationarySpace(nsWindow) {
   }
 }
 
-function applyStationaryCollectionBehavior(browserWindow) {
+function applyStationaryCollectionBehavior(browserWindow, options = {}) {
   if (!isMac || !browserWindow || browserWindow.isDestroyed()) return false;
 
   try {
@@ -178,8 +178,14 @@ function applyStationaryCollectionBehavior(browserWindow) {
     msgVoidBool(nsWindow, selSetHidesOnDeactivate, false);
     msgVoidBool(nsWindow, selSetMovable, false);
     msgVoidLong(nsWindow, selSetAnimationBehavior, NSWindowAnimationBehaviorNone);
-    msgVoidLong(nsWindow, selSetLevel, CGAssistiveTechHighWindowLevel);
-    delegateWindowToStationarySpace(nsWindow);
+    if (!options.skipHighWindowLevel) {
+      msgVoidLong(nsWindow, selSetLevel, CGAssistiveTechHighWindowLevel);
+    }
+    // dock underlay 模式下跳过 SkyLight Space 委派：absoluteLevel=100 的 Space
+    // 会覆盖 NSWindowLevel，使 floating(3) 级别的窗口仍显示在 Dock(20) 上方
+    if (!options.skipSkyLightDelegation) {
+      delegateWindowToStationarySpace(nsWindow);
+    }
     return true;
   } catch (err) {
     if (!warnedApplyFailure) {

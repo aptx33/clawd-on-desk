@@ -7,6 +7,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert");
 
 const {
+  findNearestArea,
   findNearestWorkArea,
   computeLooseClamp,
   SYNTHETIC_WORK_AREA,
@@ -14,6 +15,7 @@ const {
 
 const wa = (x, y, w, h) => ({ x, y, width: w, height: h });
 const display = (x, y, w, h) => ({ workArea: wa(x, y, w, h) });
+const displayWithBounds = (bounds, workArea) => ({ bounds, workArea });
 
 describe("findNearestWorkArea", () => {
   it("returns the only display's workArea when there is one display", () => {
@@ -57,6 +59,20 @@ describe("findNearestWorkArea", () => {
   });
 });
 
+describe("findNearestArea", () => {
+  it("defaults to workArea so the pet avoids Dock space", () => {
+    const d = displayWithBounds(wa(0, 0, 1440, 900), wa(0, 0, 1440, 840));
+    const result = findNearestArea([d], null, 100, 880);
+    assert.deepStrictEqual(result, wa(0, 0, 1440, 840));
+  });
+
+  it("uses bounds in Dock-underlay mode so the pet can enter Dock space", () => {
+    const d = displayWithBounds(wa(0, 0, 1440, 900), wa(0, 0, 1440, 840));
+    const result = findNearestArea([d], null, 100, 880, { areaKind: "bounds" });
+    assert.deepStrictEqual(result, wa(0, 0, 1440, 900));
+  });
+});
+
 describe("computeLooseClamp", () => {
   it("clamps to a single display when window is well inside it", () => {
     const result = computeLooseClamp([display(0, 0, 1920, 1080)], null, 100, 100, 200, 200);
@@ -77,6 +93,19 @@ describe("computeLooseClamp", () => {
     // margin = 50, x can go as low as -50
     const result = computeLooseClamp(displays, null, -100, 100, 200, 200);
     assert.strictEqual(result.x, -50);
+  });
+
+  it("uses workArea by default when clamping near a bottom Dock", () => {
+    const d = displayWithBounds(wa(0, 0, 1440, 900), wa(0, 0, 1440, 840));
+    const result = computeLooseClamp([d], null, 100, 870, 100, 100);
+    assert.strictEqual(result.y, 765);
+  });
+
+  it("uses bounds for Dock-underlay clamp and mini side-edge calculations", () => {
+    const d = displayWithBounds(wa(0, 0, 1440, 900), wa(80, 0, 1360, 900));
+    const result = computeLooseClamp([d], null, 10, 870, 100, 100, { areaKind: "bounds" });
+    assert.strictEqual(result.x, 10);
+    assert.strictEqual(result.y, 825);
   });
 
   // ── issue #93 regression cases ──

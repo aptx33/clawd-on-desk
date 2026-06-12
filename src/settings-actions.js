@@ -239,6 +239,7 @@ const updateRegistry = {
     }
     return { status: "ok" };
   },
+  allowDockUnderlay: requireBoolean("allowDockUnderlay"),
 
   // ── Theme ──
   theme: requireString("theme"),

@@ -56,6 +56,11 @@ describe("prefs.getDefaults", () => {
       );
     }
   });
+
+  it("keeps Dock underlay disabled by default", () => {
+    const d = prefs.getDefaults();
+    assert.strictEqual(d.allowDockUnderlay, false);
+  });
 });
 
 describe("prefs.validate", () => {
@@ -63,6 +68,7 @@ describe("prefs.validate", () => {
     const v = prefs.validate({
       lang: "klingon",       // not in enum
       soundMuted: "yes",     // wrong type
+      allowDockUnderlay: "yes",
       x: NaN,                // not finite
       bubbleFollowPet: true, // ok
       hideBubbles: 0,        // wrong type
@@ -70,6 +76,7 @@ describe("prefs.validate", () => {
     const d = prefs.getDefaults();
     assert.strictEqual(v.lang, d.lang);
     assert.strictEqual(v.soundMuted, false);
+    assert.strictEqual(v.allowDockUnderlay, false);
     assert.strictEqual(v.x, 0);
     assert.strictEqual(v.bubbleFollowPet, true);
     assert.strictEqual(v.hideBubbles, false);
@@ -79,6 +86,7 @@ describe("prefs.validate", () => {
     const v = prefs.validate({
       lang: "zh",
       soundMuted: true,
+      allowDockUnderlay: true,
       bubbleFollowPet: true,
       x: 100,
       y: -50,
@@ -88,6 +96,7 @@ describe("prefs.validate", () => {
     });
     assert.strictEqual(v.lang, "zh");
     assert.strictEqual(v.soundMuted, true);
+    assert.strictEqual(v.allowDockUnderlay, true);
     assert.strictEqual(v.bubbleFollowPet, true);
     assert.strictEqual(v.x, 100);
     assert.strictEqual(v.y, -50);

@@ -76,7 +76,7 @@ describe("updateRegistry pure-data validators", () => {
     const deps = { snapshot: baseSnapshot };
     for (const key of [
       "soundMuted", "bubbleFollowPet", "hideBubbles",
-      "showSessionId", "miniMode", "openAtLoginHydrated",
+      "showSessionId", "miniMode", "openAtLoginHydrated", "allowDockUnderlay",
     ]) {
       assert.strictEqual(updateRegistry[key](true, deps).status, "ok", `${key}(true)`);
       assert.strictEqual(updateRegistry[key](false, deps).status, "ok", `${key}(false)`);

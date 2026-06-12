@@ -11,14 +11,22 @@
 // so setBounds() calls stay valid until the display topology stabilizes.
 const SYNTHETIC_WORK_AREA = { x: 0, y: 0, width: 1920, height: 1080 };
 
-function findNearestWorkArea(displays, primaryWa, cx, cy) {
+function pickDisplayArea(display, areaKind) {
+  if (!display) return null;
+  if (areaKind === "bounds" && display.bounds) return display.bounds;
+  return display.workArea || display.bounds || null;
+}
+
+function findNearestArea(displays, primaryArea, cx, cy, options = {}) {
+  const areaKind = options.areaKind || "workArea";
   if (!Array.isArray(displays) || displays.length === 0) {
-    return primaryWa || SYNTHETIC_WORK_AREA;
+    return primaryArea || SYNTHETIC_WORK_AREA;
   }
-  let nearest = displays[0].workArea;
+  let nearest = pickDisplayArea(displays[0], areaKind) || primaryArea || SYNTHETIC_WORK_AREA;
   let minDist = Infinity;
   for (const d of displays) {
-    const wa = d.workArea;
+    const wa = pickDisplayArea(d, areaKind);
+    if (!wa) continue;
     const dx = Math.max(wa.x - cx, 0, cx - (wa.x + wa.width));
     const dy = Math.max(wa.y - cy, 0, cy - (wa.y + wa.height));
     const dist = dx * dx + dy * dy;
@@ -27,11 +35,17 @@ function findNearestWorkArea(displays, primaryWa, cx, cy) {
   return nearest;
 }
 
-function computeLooseClamp(displays, primaryWa, x, y, w, h) {
+function findNearestWorkArea(displays, primaryWa, cx, cy) {
+  return findNearestArea(displays, primaryWa, cx, cy);
+}
+
+function computeLooseClamp(displays, primaryWa, x, y, w, h, options = {}) {
+  const areaKind = options.areaKind || "workArea";
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   if (Array.isArray(displays)) {
     for (const d of displays) {
-      const wa = d.workArea;
+      const wa = pickDisplayArea(d, areaKind);
+      if (!wa) continue;
       if (wa.x < minX) minX = wa.x;
       if (wa.y < minY) minY = wa.y;
       if (wa.x + wa.width > maxX) maxX = wa.x + wa.width;
@@ -56,6 +70,7 @@ function computeLooseClamp(displays, primaryWa, x, y, w, h) {
 }
 
 module.exports = {
+  findNearestArea,
   findNearestWorkArea,
   computeLooseClamp,
   SYNTHETIC_WORK_AREA,

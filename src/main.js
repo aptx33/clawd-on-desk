@@ -3,7 +3,7 @@ const path = require("path");
 const fs = require("fs");
 const { applyStationaryCollectionBehavior } = require("./mac-window");
 const hitGeometry = require("./hit-geometry");
-const { findNearestWorkArea, computeLooseClamp, SYNTHETIC_WORK_AREA } = require("./work-area");
+const { findNearestArea, findNearestWorkArea, computeLooseClamp, SYNTHETIC_WORK_AREA } = require("./work-area");
 const { getLaunchSizingWorkArea, getProportionalPixelSize } = require("./size-utils");
 const { keepOutOfTaskbar } = require("./taskbar");
 
@@ -236,9 +236,9 @@ function getCurrentPixelSize(overrideWa) {
   let wa = overrideWa;
   if (!wa && win && !win.isDestroyed()) {
     const { x, y, width, height } = win.getBounds();
-    wa = getNearestWorkArea(x + width / 2, y + height / 2);
+    wa = getNearestPetArea(x + width / 2, y + height / 2);
   }
-  if (!wa) wa = getPrimaryWorkAreaSafe() || SYNTHETIC_WORK_AREA;
+  if (!wa) wa = getPrimaryPetAreaSafe() || SYNTHETIC_WORK_AREA;
   return getProportionalPixelSize(ratio, wa);
 }
 let contextMenu;
@@ -249,6 +249,7 @@ let isQuitting = false;
 // directly (writes go through ctx setters → controller.applyUpdate).
 let showTray = _settingsController.get("showTray");
 let showDock = _settingsController.get("showDock");
+let allowDockUnderlay = _settingsController.get("allowDockUnderlay");
 let autoStartWithClaude = _settingsController.get("autoStartWithClaude");
 let openAtLogin = _settingsController.get("openAtLogin");
 let bubbleFollowPet = _settingsController.get("bubbleFollowPet");
@@ -815,22 +816,24 @@ function repositionFloatingBubbles() {
 // the native path also mirrors Masko Code's SkyLight-backed stationary Space.
 function reapplyMacVisibility() {
   if (!isMac) return;
-  const apply = (w) => {
+  const apply = (w, options = {}) => {
     if (w && !w.isDestroyed()) {
-      w.setAlwaysOnTop(true, MAC_TOPMOST_LEVEL);
-      if (!applyStationaryCollectionBehavior(w)) {
+      const dockUnderlay = !!options.dockUnderlay;
+      w.setAlwaysOnTop(true, dockUnderlay ? MAC_DOCK_UNDERLAY_LEVEL : MAC_TOPMOST_LEVEL);
+      const nativeOptions = { skipHighWindowLevel: dockUnderlay, skipSkyLightDelegation: dockUnderlay };
+      if (!applyStationaryCollectionBehavior(w, nativeOptions)) {
         const opts = { visibleOnFullScreen: true };
         if (!showDock) opts.skipTransformProcessType = true;
         w.setVisibleOnAllWorkspaces(true, opts);
         // First, try the native flicker-free path.
         // If the native path fails, use Electron's cross-space API as a fallback.
         // After using Electron as a fallback, try the native enhancement again to avoid Electron resetting the window behavior we want.
-        applyStationaryCollectionBehavior(w);
+        applyStationaryCollectionBehavior(w, nativeOptions);
       }
     }
   };
-  apply(win);
-  apply(hitWin);
+  apply(win, { dockUnderlay: shouldLowerPetForDockUnderlay() });
+  apply(hitWin, { dockUnderlay: shouldLowerPetForDockUnderlay() });
   for (const perm of pendingPermissions) apply(perm.bubble);
   apply(_updateBubble.getBubbleWindow());
   apply(contextMenuOwner);
@@ -1023,6 +1026,7 @@ _agentRuntime = createAgentRuntimeMain({
 // a slow watchdog (20s) to recover from silent shell-initiated z-order drops.
 const WIN_TOPMOST_LEVEL = "pop-up-menu";  // above taskbar-level UI
 const MAC_TOPMOST_LEVEL = "screen-saver"; // above fullscreen apps on macOS
+const MAC_DOCK_UNDERLAY_LEVEL = "floating"; // allows Dock/system UI to sit above the pet
 const TOPMOST_WATCHDOG_MS = 5_000;
 let topmostWatchdog = null;
 let hwndRecoveryTimer = null;
@@ -1189,6 +1193,25 @@ const { t, buildContextMenu, buildTrayMenu, rebuildAllMenus, createTray,
         destroyTray, showPetContextMenu, popupMenuAt, popUpTrayMenu, ensureContextMenuOwner,
         requestAppQuit, applyDockVisibility } = _menu;
 
+function applyDockUnderlayModeChange() {
+  reapplyMacVisibility();
+  if (!win || win.isDestroyed()) return;
+  if (_mini.getMiniMode()) {
+    _mini.handleDisplayChange();
+    return;
+  }
+  syncHitWin();
+  if (isDockUnderlayEnabled()) return;
+  const size = getCurrentPixelSize();
+  const { x, y } = win.getBounds();
+  const clamped = clampToScreen(x, y, size.width, size.height);
+  if (clamped.x !== x || clamped.y !== y) {
+    win.setBounds({ ...clamped, width: size.width, height: size.height });
+    syncHitWin();
+    repositionUpdateBubble();
+  }
+}
+
 // ── Settings subscribers ──
 //
 // Single source of truth: any change to `_settingsController` lands here
@@ -1199,7 +1222,7 @@ const { t, buildContextMenu, buildTrayMenu, rebuildAllMenus, createTray,
 // from a future settings panel land here identically.
 const MENU_AFFECTING_KEYS = new Set([
   "lang", "soundMuted", "bubbleFollowPet", "hideBubbles", "aiStuckBubbles", "aiDoneBubbles",
-  "petOpacity", "showSessionId", "autoStartWithClaude", "openAtLogin", "showTray", "showDock", "theme", "size",
+  "petOpacity", "showSessionId", "autoStartWithClaude", "openAtLogin", "showTray", "showDock", "allowDockUnderlay", "theme", "size",
   "autoHideOnSleep",
 ]);
 function wireSettingsSubscribers() {
@@ -1217,6 +1240,12 @@ function wireSettingsSubscribers() {
       showDock = changes.showDock;
       try { applyDockVisibility(); } catch (err) {
         console.warn("Clawd: applyDockVisibility failed:", err && err.message);
+      }
+    }
+    if ("allowDockUnderlay" in changes) {
+      allowDockUnderlay = changes.allowDockUnderlay;
+      try { applyDockUnderlayModeChange(); } catch (err) {
+        console.warn("Clawd: dock underlay mode failed:", err && err.message);
       }
     }
     // autoStartWithClaude / openAtLogin are object-form pre-commit gates in
@@ -1427,8 +1456,8 @@ function createWindow() {
   }
   const launchSizingWorkArea = getLaunchSizingWorkArea(
     prefs,
-    getPrimaryWorkAreaSafe() || SYNTHETIC_WORK_AREA,
-    getNearestWorkArea,
+    getPrimaryPetAreaSafe() || SYNTHETIC_WORK_AREA,
+    getNearestPetArea,
   );
   const size = getCurrentPixelSize(launchSizingWorkArea);
 
@@ -1447,7 +1476,7 @@ function createWindow() {
     startX = clamped.x;
     startY = clamped.y;
   } else {
-    const workArea = getPrimaryWorkAreaSafe() || SYNTHETIC_WORK_AREA;
+    const workArea = getPrimaryPetAreaSafe() || SYNTHETIC_WORK_AREA;
     startX = workArea.x + workArea.width - size.width - 20;
     startY = workArea.y + workArea.height - size.height - 20;
   }
@@ -1614,6 +1643,7 @@ function createWindow() {
   ipcMain.on("drag-lock", (event, locked) => {
     dragLocked = !!locked;
     if (locked) mouseOverPet = true;
+    if (isDockUnderlayEnabled() && locked) reapplyMacVisibility();
   });
 
   // Reaction relay: hitWin → main → renderWin
@@ -1625,7 +1655,6 @@ function createWindow() {
 
   ipcMain.on("drag-end", () => {
     if (!_mini.getMiniMode() && !_mini.getMiniTransitioning()) {
-      checkMiniModeSnap();
       // After drag, clamp to the nearest screen (loose clamp during drag allows cross-screen).
       // In proportional mode, also recalculate size for the landing display.
       if (win && !win.isDestroyed()) {
@@ -1634,6 +1663,7 @@ function createWindow() {
         const clamped = clampToScreen(x, y, size.width, size.height);
         win.setBounds({ ...clamped, width: size.width, height: size.height });
         syncHitWin();
+        if (isDockUnderlayEnabled()) reapplyMacVisibility();
         repositionUpdateBubble();
       }
     }
@@ -1770,22 +1800,65 @@ function getPrimaryWorkAreaSafe() {
   }
 }
 
+function isDockUnderlayEnabled() {
+  return isMac && !!allowDockUnderlay;
+}
+
+function shouldLowerPetForDockUnderlay() {
+  return isDockUnderlayEnabled() && !dragLocked;
+}
+
+function getDockUnderlayBottomMargin(h) {
+  const layout = activeTheme && activeTheme.layout;
+  const baselineBottomRatio = layout && Number.isFinite(layout.baselineBottomRatio)
+    ? layout.baselineBottomRatio
+    : 0.05;
+  return Math.round(h * Math.max(0.25, baselineBottomRatio + 0.2));
+}
+
+function getPetAreaKind() {
+  return isDockUnderlayEnabled() ? "bounds" : "workArea";
+}
+
+function getDisplayPetArea(display) {
+  if (!display) return null;
+  if (isDockUnderlayEnabled() && display.bounds) return display.bounds;
+  return display.workArea || display.bounds || null;
+}
+
+function getPrimaryPetAreaSafe() {
+  try {
+    const primary = screen.getPrimaryDisplay();
+    if (!primary) return null;
+    return getDisplayPetArea(primary);
+  } catch {
+    return null;
+  }
+}
+
 function getNearestWorkArea(cx, cy) {
   return findNearestWorkArea(screen.getAllDisplays(), getPrimaryWorkAreaSafe(), cx, cy);
 }
 
-// Loose clamp used during drag: union of all display work areas as the boundary,
+function getNearestPetArea(cx, cy) {
+  return findNearestArea(screen.getAllDisplays(), getPrimaryPetAreaSafe(), cx, cy, { areaKind: getPetAreaKind() });
+}
+
+// Loose clamp used during drag: union of all active pet areas as the boundary,
 // so the pet can freely cross between screens. Only prevents going fully off-screen.
 function looseClampToDisplays(x, y, w, h) {
-  return computeLooseClamp(screen.getAllDisplays(), getPrimaryWorkAreaSafe(), x, y, w, h);
+  return computeLooseClamp(screen.getAllDisplays(), getPrimaryPetAreaSafe(), x, y, w, h, { areaKind: getPetAreaKind() });
 }
 
 function clampToScreen(x, y, w, h) {
-  const nearest = getNearestWorkArea(x + w / 2, y + h / 2);
+  const nearest = getNearestPetArea(x + w / 2, y + h / 2);
   const mLeft  = Math.round(w * 0.25);
   const mRight = Math.round(w * 0.25);
   const mTop   = Math.round(h * 0.6);
-  const mBot   = Math.round(h * 0.04);
+  let mBot = Math.round(h * 0.04);
+  if (isDockUnderlayEnabled()) {
+    mBot = getDockUnderlayBottomMargin(h);
+  }
   return {
     x: Math.max(nearest.x - mLeft, Math.min(x, nearest.x + nearest.width - w + mRight)),
     y: Math.max(nearest.y - mTop,  Math.min(y, nearest.y + nearest.height - h + mBot)),
@@ -1811,6 +1884,8 @@ const _miniCtx = {
   stopWakePoll,
   clampToScreen,
   getNearestWorkArea,
+  getNearestPetArea,
+  getDisplayPetArea,
   get bubbleFollowPet() { return bubbleFollowPet; },
   get pendingPermissions() { return pendingPermissions; },
   repositionBubbles: () => repositionFloatingBubbles(),

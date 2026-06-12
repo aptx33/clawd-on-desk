@@ -105,9 +105,12 @@ function seamBoundary(wa, yMid, edge) {
   const displays = screen.getAllDisplays();
   const cx = wa.x + wa.width / 2;
   const cy = wa.y + wa.height / 2;
-  const local = displays.find((d) =>
-    cx >= d.workArea.x && cx <= d.workArea.x + d.workArea.width &&
-    cy >= d.workArea.y && cy <= d.workArea.y + d.workArea.height);
+  const local = displays.find((d) => {
+    const area = ctx.getDisplayPetArea ? ctx.getDisplayPetArea(d) : d.workArea;
+    return area &&
+      cx >= area.x && cx <= area.x + area.width &&
+      cy >= area.y && cy <= area.y + area.height;
+  });
   const lb = local ? local.bounds : wa;
   const seam = edge === "right" ? lb.x + lb.width : lb.x;
   const overlapsY = (d) => Number.isFinite(yMid) && yMid >= d.bounds.y && yMid <= d.bounds.y + d.bounds.height;
@@ -170,7 +173,8 @@ function checkMiniModeSnap() {
   const centerX = bounds.x + size.width / 2;
   const displays = screen.getAllDisplays();
   for (const d of displays) {
-    const wa = d.workArea;
+    const wa = ctx.getDisplayPetArea ? ctx.getDisplayPetArea(d) : d.workArea;
+    if (!wa) continue;
     const centerY = bounds.y + size.height / 2;
     if (centerX < wa.x || centerX > wa.x + wa.width) continue;
     if (centerY < wa.y || centerY > wa.y + wa.height) continue;
@@ -268,7 +272,7 @@ function exitMiniMode() {
 
   const size = _getSize();
   const clamped = ctx.clampToScreen(preMiniX, preMiniY, size.width, size.height);
-  const wa = ctx.getNearestWorkArea(clamped.x + size.width / 2, clamped.y + size.height / 2);
+  const wa = ctx.getNearestPetArea(clamped.x + size.width / 2, clamped.y + size.height / 2);
   const mEdge = Math.round(size.width * 0.25);
   // Prevent right-edge re-snap
   if (clamped.x >= wa.x + wa.width - size.width + mEdge - SNAP_TOLERANCE) {
@@ -305,7 +309,7 @@ function exitMiniMode() {
 function enterMiniViaMenu() {
   const bounds = ctx.win.getBounds();
   const size = _getSize();
-  const wa = ctx.getNearestWorkArea(bounds.x + size.width / 2, bounds.y + size.height / 2);
+  const wa = ctx.getNearestPetArea(bounds.x + size.width / 2, bounds.y + size.height / 2);
 
   // Auto-detect nearest edge
   const centerX = bounds.x + size.width / 2;
@@ -355,11 +359,12 @@ function handleDisplayChange() {
   if (!miniMode) return;
   const size = _getSize();
   const snapY = miniSnap ? miniSnap.y : ctx.win.getBounds().y;
-  const wa = ctx.getNearestWorkArea(currentMiniX + size.width / 2, snapY + size.height / 2);
+  const wa = ctx.getNearestPetArea(currentMiniX + size.width / 2, snapY + size.height / 2);
   currentMiniX = calcMiniX(wa, size);
   const clampedY = Math.max(wa.y, Math.min(snapY, wa.y + wa.height - size.height));
   miniSnap = { y: clampedY, width: size.width, height: size.height };
   ctx.win.setBounds({ x: currentMiniX, y: clampedY, width: size.width, height: size.height });
+  ctx.syncHitWin();
   refreshContainedBoundary(wa, clampedY + size.height / 2);
   syncContainedClip();
 }
@@ -368,11 +373,12 @@ function handleResize(sizeKey) {
   const size = ctx.SIZES[sizeKey] || _getSize();
   if (!miniMode) return false;
   const { y } = ctx.win.getBounds();
-  const wa = ctx.getNearestWorkArea(currentMiniX + size.width / 2, y + size.height / 2);
+  const wa = ctx.getNearestPetArea(currentMiniX + size.width / 2, y + size.height / 2);
   currentMiniX = calcMiniX(wa, size);
   const clampedY = Math.max(wa.y, Math.min(y, wa.y + wa.height - size.height));
   miniSnap = { y: clampedY, width: size.width, height: size.height };
   ctx.win.setBounds({ x: currentMiniX, y: clampedY, width: size.width, height: size.height });
+  ctx.syncHitWin();
   refreshContainedBoundary(wa, clampedY + size.height / 2);
   syncContainedClip();
   return true;
@@ -382,7 +388,7 @@ function restoreFromPrefs(prefs, size) {
   preMiniX = prefs.preMiniX || 0;
   preMiniY = prefs.preMiniY || 0;
   miniEdge = prefs.miniEdge || "right";
-  const wa = ctx.getNearestWorkArea(prefs.x + size.width / 2, prefs.y + size.height / 2);
+  const wa = ctx.getNearestPetArea(prefs.x + size.width / 2, prefs.y + size.height / 2);
   currentMiniX = calcMiniX(wa, size);
   const startY = Math.max(wa.y, Math.min(prefs.y, wa.y + wa.height - size.height));
   miniSnap = { y: startY, width: size.width, height: size.height };

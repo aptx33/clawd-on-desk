@@ -41,6 +41,8 @@ const STRINGS = {
     rowLanguageDesc: "Interface language for menus and bubbles.",
     rowSound: "Sound effects",
     rowSoundDesc: "Play a chime when Clawd finishes a task or asks for input.",
+    rowDockUnderlay: "Let Dock cover Clawd",
+    rowDockUnderlayDesc: "Allow the macOS Dock to sit above the pet when you drag Clawd into Dock space.",
     rowOpenAtLogin: "Open at login",
     rowOpenAtLoginDesc: "Start Clawd automatically when you log in.",
     rowStartWithClaude: "Start with Claude Code",
@@ -83,6 +85,8 @@ const STRINGS = {
     rowLanguageDesc: "菜单和气泡的界面语言。",
     rowSound: "音效",
     rowSoundDesc: "Clawd 完成任务或需要输入时播放提示音。",
+    rowDockUnderlay: "允许沉入 Dock",
+    rowDockUnderlayDesc: "拖到底部或侧边 Dock 区域时，允许 macOS Dock 盖在桌宠上方。",
     rowOpenAtLogin: "开机自启",
     rowOpenAtLoginDesc: "登录系统时自动启动 Clawd。",
     rowStartWithClaude: "随 Claude Code 启动",
@@ -313,6 +317,11 @@ function renderGeneralTab(parent) {
       descKey: "rowSoundDesc",
       // soundMuted is inverse: ON-switch means sound enabled.
       invert: true,
+    }),
+    buildSwitchRow({
+      key: "allowDockUnderlay",
+      labelKey: "rowDockUnderlay",
+      descKey: "rowDockUnderlayDesc",
     }),
   ]));
 
