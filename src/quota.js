@@ -475,6 +475,7 @@ function _readSecrets() {
 
 function initQuota(ctx) {
   let _timer = null;
+  let _lastRefreshAt = 0;
   let _quotaData = { cursor: null, cpa: null, updatedAt: 0 };
   let _listeners = [];
   const _secrets = _readSecrets();
@@ -521,15 +522,19 @@ function initQuota(ctx) {
 
     const cursorTotal = ctx.getQuotaPref("quotaCursorTotal") || 500;
     _quotaData = buildQuotaData(cursorRaw, cpaData, cursorTotal);
+    _lastRefreshAt = Date.now();
+    console.log(`[quota] refreshed at ${new Date().toLocaleString("zh-CN", { hour12: false })}`);
     _notify();
     return _quotaData;
   }
 
+  // 面板显示时按需刷新：距上次刷新超过 staleMs 才触发
+  function refreshIfStale(staleMs) {
+    if (Date.now() - _lastRefreshAt >= staleMs) refresh();
+  }
+
   function start() {
-    const interval = ctx.getQuotaPref("quotaRefreshInterval") || 300000;
     refresh();
-    if (_timer) clearInterval(_timer);
-    _timer = setInterval(() => refresh(), interval);
   }
 
   function stop() {
@@ -539,6 +544,7 @@ function initQuota(ctx) {
   return {
     getQuotaData,
     refresh,
+    refreshIfStale,
     onUpdate,
     start,
     stop,

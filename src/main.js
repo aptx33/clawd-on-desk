@@ -1743,6 +1743,7 @@ function createWindow() {
     setQuotaPref: (key, value) => _settingsController.applyUpdate(key, value),
     getQuotaData: () => _quotaModule.getQuotaData(),
     refreshQuota: () => _quotaModule.refresh(),
+    refreshQuotaIfStale: (ms) => _quotaModule.refreshIfStale(ms),
     onQuotaUpdate: (fn) => _quotaModule.onUpdate(fn),
     popUpTrayMenu: () => popUpTrayMenu(),
     getHitRectScreen,

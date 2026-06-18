@@ -155,6 +155,7 @@ module.exports = function initQuotaPanel(ctx) {
     _positionForHover();
     _panelWin.showInactive();
     _sendData();
+    ctx.refreshQuotaIfStale(600000);
   }
 
   function showTray() {
@@ -166,6 +167,7 @@ module.exports = function initQuotaPanel(ctx) {
     _panelWin.show();
     _panelWin.focus();
     _sendData();
+    ctx.refreshQuotaIfStale(600000);
   }
 
   function hidePanel() {
