@@ -8,8 +8,9 @@ const path = require("path");
 
 const isMac = process.platform === "darwin";
 const PANEL_WIDTH = 340;
-const HOVER_SHOW_DELAY = 300;
+const HOVER_SHOW_DELAY = 2000;
 const HOVER_HIDE_DELAY = 500;
+const HOVER_PANEL_LEFT_SHIFT = 72;
 const TRAY_REOPEN_GUARD_MS = 300;
 const MAC_TOPMOST_LEVEL = "pop-up-menu";
 
@@ -105,14 +106,14 @@ module.exports = function initQuotaPanel(ctx) {
     const bounds = petWin.getBounds();
     const hitRect = ctx.getHitRectScreen(bounds);
 
-    // 角色右侧 +8px
-    let x = Math.round(hitRect.right + 8);
+    // hover 面板向左收一点，减少贴近屏幕右侧时遮挡旁边内容
+    let x = Math.round(hitRect.right + 8 - HOVER_PANEL_LEFT_SHIFT);
     let y = Math.round((hitRect.top + hitRect.bottom) / 2 - _panelHeight / 2);
 
     // 检查是否超出屏幕，超出则改为左侧
     const wa = ctx.getNearestWorkArea(x, y);
     if (x + PANEL_WIDTH > wa.x + wa.width) {
-      x = Math.round(hitRect.left - PANEL_WIDTH - 8);
+      x = Math.round(hitRect.left - PANEL_WIDTH - 8 - HOVER_PANEL_LEFT_SHIFT);
     }
     // Y 边界钳制（底部留 20px 间距）
     const BOTTOM_MARGIN = 20;
@@ -209,13 +210,15 @@ module.exports = function initQuotaPanel(ctx) {
     _clearTimers();
     _hoverShowTimer = setTimeout(() => {
       _hoverShowTimer = null;
+      if (!ctx.mouseOverPet) return;
       showHover();
     }, HOVER_SHOW_DELAY);
   }
 
   function scheduleHoverHide() {
+    cancelHoverShow();
     if (_mode !== "hover") return;
-    _clearTimers();
+    if (_hoverHideTimer) { clearTimeout(_hoverHideTimer); _hoverHideTimer = null; }
     _hoverHideTimer = setTimeout(() => {
       _hoverHideTimer = null;
       if (!_mouseInPanel) {

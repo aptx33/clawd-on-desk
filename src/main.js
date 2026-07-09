@@ -1737,6 +1737,7 @@ function createWindow() {
     get win() { return win; },
     get tray() { return tray; },
     get miniMode() { return _mini.getMiniMode(); },
+    get mouseOverPet() { return mouseOverPet; },
     isPetVisible: () => !!(win && !win.isDestroyed() && win.isVisible() && hitWin && !hitWin.isDestroyed() && hitWin.isVisible() && !petHidden && !_autoHidden),
     get pendingPermissions() { return pendingPermissions; },
     getQuotaPref: (key) => _settingsController.get(key),
