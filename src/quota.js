@@ -458,14 +458,33 @@ function buildQuotaData(cursorRaw, cpaData, cursorTotal) {
   return result;
 }
 
-// ── Secrets file (project root, gitignored) ──
+// ── Secrets file ──
+// 开发模式：项目根目录 quota-secrets.json
+// 打包模式：asar 内读不到，fallback 到 userData 目录
 
 const SECRETS_PATH = path.join(__dirname, "..", "quota-secrets.json");
 
+function _getUserDataSecretsPath() {
+  try {
+    const { app } = require("electron");
+    return path.join(app.getPath("userData"), "quota-secrets.json");
+  } catch {
+    return null;
+  }
+}
+
 function _readSecrets() {
+  // 优先读项目根（开发模式可达）
   try {
     if (fs.existsSync(SECRETS_PATH)) {
       return JSON.parse(fs.readFileSync(SECRETS_PATH, "utf8"));
+    }
+  } catch {}
+  // fallback 到 userData（打包模式）
+  try {
+    const udPath = _getUserDataSecretsPath();
+    if (udPath && fs.existsSync(udPath)) {
+      return JSON.parse(fs.readFileSync(udPath, "utf8"));
     }
   } catch {}
   return {};
