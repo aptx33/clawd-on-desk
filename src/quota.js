@@ -1,16 +1,16 @@
 "use strict";
 
-// src/quota.js — AI quota data layer (CPA + Cursor)
+// src/quota.js — AI quota data layer (Codex direct + CPA + Cursor)
 // [quota] Independent module — no coupling to Clawd core.
 //
-// Polls CPA management API and Cursor local auth for usage data.
+// Reads Codex app-server, CPA management API and Cursor local auth for usage data.
 // Exposes getQuotaData(), refresh(), start(), stop() for consumers.
 
 const fs = require("fs");
 const path = require("path");
 const https = require("https");
 const http = require("http");
-const { execFile } = require("child_process");
+const { execFile, spawn } = require("child_process");
 
 const isMac = process.platform === "darwin";
 
@@ -131,6 +131,128 @@ async function fetchCursorUsage(accessToken, clientId) {
     } catch {}
     throw err;
   }
+}
+
+// ── Codex direct quota fetch ──
+
+const CODEX_APP_SERVER_TIMEOUT_MS = 10000;
+const MAC_CODEX_PATH = "/Applications/ChatGPT.app/Contents/Resources/codex";
+
+function _getCodexExecutable() {
+  if (isMac && fs.existsSync(MAC_CODEX_PATH)) return MAC_CODEX_PATH;
+  return "codex";
+}
+
+// 通过 Codex 官方 app-server 读取当前 ChatGPT 登录账号额度，由 Codex 自行管理 OAuth 刷新
+function fetchCodexQuotaDirect() {
+  return new Promise((resolve, reject) => {
+    const child = spawn(_getCodexExecutable(), ["app-server"], { stdio: ["pipe", "pipe", "pipe"] });
+    let stdoutBuffer = "";
+    let stderrBuffer = "";
+    let accountResponse = null;
+    let rateLimitsResponse = null;
+    let accountFinished = false;
+    let rateLimitsFinished = false;
+    let settled = false;
+
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill();
+      if (err) reject(err);
+      else resolve(_normalizeCodexAppServerData(accountResponse, rateLimitsResponse));
+    };
+
+    const send = (message) => {
+      child.stdin.write(`${JSON.stringify(message)}\n`);
+    };
+
+    // app-server 为长驻进程，拿到本次额度快照后立即结束，避免后台残留子进程
+    const handleMessage = (message) => {
+      if (message.id === 0) {
+        if (message.error) {
+          finish(new Error(message.error.message || "Codex app-server 初始化失败"));
+          return;
+        }
+        send({ method: "initialized", params: {} });
+        send({ method: "account/read", id: 1, params: { refreshToken: false } });
+        send({ method: "account/rateLimits/read", id: 2, params: null });
+        return;
+      }
+
+      if (message.id === 1) {
+        accountFinished = true;
+        if (!message.error) accountResponse = message.result;
+      }
+      if (message.id === 2) {
+        rateLimitsFinished = true;
+        if (message.error) {
+          finish(new Error(message.error.message || "Codex 额度读取失败"));
+          return;
+        }
+        rateLimitsResponse = message.result;
+      }
+      if (accountFinished && rateLimitsFinished) finish();
+    };
+
+    child.stdout.on("data", (chunk) => {
+      stdoutBuffer += chunk.toString();
+      const lines = stdoutBuffer.split(/\r?\n/);
+      stdoutBuffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try { handleMessage(JSON.parse(line)); } catch {}
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      stderrBuffer = (stderrBuffer + chunk.toString()).slice(-500);
+    });
+    child.on("error", (err) => finish(err));
+    child.on("exit", (code) => {
+      if (!settled) finish(new Error(`Codex app-server 提前退出 (${code}): ${stderrBuffer.trim()}`));
+    });
+
+    const timer = setTimeout(() => finish(new Error("Codex app-server 额度读取超时")), CODEX_APP_SERVER_TIMEOUT_MS);
+    send({
+      method: "initialize",
+      id: 0,
+      params: { clientInfo: { name: "clawd_on_desk", title: "Clawd on Desk", version: "0.0.0" } },
+    });
+  });
+}
+
+function _appendCodexSnapshotLimits(target, snapshot) {
+  if (!snapshot) return;
+  for (const window of [snapshot.primary, snapshot.secondary]) {
+    if (!window || typeof window.usedPercent !== "number") continue;
+    target.push({
+      limitId: snapshot.limitId || null,
+      limitName: snapshot.limitName || null,
+      usedPercent: window.usedPercent,
+      windowDurationMins: window.windowDurationMins ?? null,
+      resetAt: window.resetsAt ? window.resetsAt * 1000 : null,
+    });
+  }
+}
+
+// 面板只展示主 Codex 额度，独立模型额度桶不在这里混合展示
+function _normalizeCodexAppServerData(accountResponse, rateLimitsResponse) {
+  const mainSnapshot = rateLimitsResponse?.rateLimits;
+  if (!mainSnapshot) return null;
+
+  const limits = [];
+  _appendCodexSnapshotLimits(limits, mainSnapshot);
+
+  const account = accountResponse?.account;
+  const resetCredits = rateLimitsResponse.rateLimitResetCredits?.availableCount;
+  return {
+    source: "direct",
+    name: account?.email || "当前登录",
+    plan: mainSnapshot.planType || account?.planType || "",
+    limits,
+    resetCredits: Number.isInteger(resetCredits) ? resetCredits : null,
+  };
 }
 
 // ── CPA quota fetch ──
@@ -324,6 +446,18 @@ function _isCpaAuthEnabled(file) {
   return String(file.status || "").toLowerCase() !== "disabled";
 }
 
+function _normalizeCpaWindow(window, fallbackWindowDurationMins) {
+  if (!window || typeof window.used_percent !== "number") return null;
+  const durationSeconds = window.limit_window_seconds ?? window.window_seconds;
+  return {
+    limitId: "codex",
+    limitName: null,
+    usedPercent: window.used_percent,
+    windowDurationMins: typeof durationSeconds === "number" ? Math.round(durationSeconds / 60) : fallbackWindowDurationMins,
+    resetAfterSeconds: window.reset_after_seconds ?? null,
+  };
+}
+
 async function fetchFullCpaData(managementKey) {
   const authData = await fetchCpaAuthFiles(managementKey);
   const files = (authData?.files || []).filter(_isCpaAuthEnabled);
@@ -334,12 +468,15 @@ async function fetchFullCpaData(managementKey) {
   // 并发获取所有凭证的额度
   const codexResults = await Promise.all(codexFiles.map(async (f) => {
     const base = {
+      source: "cpa",
       name: f.label || f.account || f.name,
       plan: f.id_token?.plan_type || "",
       status: f.status || "unknown",
       unavailable: !!f.unavailable,
       success: f.success || 0,
       failed: f.failed || 0,
+      limits: [],
+      resetCredits: null,
     };
     try {
       const accountId = f.id_token?.chatgpt_account_id;
@@ -352,10 +489,14 @@ async function fetchFullCpaData(managementKey) {
         if (pw) {
           base.fiveHourUsedPct = pw.used_percent ?? null;
           base.fiveHourResetSec = pw.reset_after_seconds ?? null;
+          const normalized = _normalizeCpaWindow(pw, sw ? 300 : null);
+          if (normalized) base.limits.push(normalized);
         }
         if (sw) {
           base.weeklyUsedPct = sw.used_percent ?? null;
           base.weeklyResetSec = sw.reset_after_seconds ?? null;
+          const normalized = _normalizeCpaWindow(sw, 10080);
+          if (normalized) base.limits.push(normalized);
         }
         base.limitReached = rl.limit_reached || false;
       }
@@ -415,8 +556,8 @@ async function fetchFullCpaData(managementKey) {
 
 // ── Data model ──
 
-function buildQuotaData(cursorRaw, cpaData, cursorTotal) {
-  const result = { cursor: null, cpa: null, updatedAt: Date.now() };
+function buildQuotaData(cursorRaw, cpaData, codexDirect, cursorTotal) {
+  const result = { cursor: null, codex: [], cpa: null, updatedAt: Date.now() };
 
   // Cursor
   if (cursorRaw && typeof cursorRaw === "object") {
@@ -454,6 +595,10 @@ function buildQuotaData(cursorRaw, cpaData, cursorTotal) {
   if (cpaData) {
     result.cpa = cpaData;
   }
+
+  // 当前直登账号优先展示，CPA 管理的多账号继续追加且独立降级
+  if (codexDirect) result.codex.push(codexDirect);
+  if (cpaData?.codex) result.codex.push(...cpaData.codex);
 
   return result;
 }
@@ -495,7 +640,7 @@ function _readSecrets() {
 function initQuota(ctx) {
   let _timer = null;
   let _lastRefreshAt = 0;
-  let _quotaData = { cursor: null, cpa: null, updatedAt: 0 };
+  let _quotaData = { cursor: null, codex: [], cpa: null, updatedAt: 0 };
   let _listeners = [];
   const _secrets = _readSecrets();
 
@@ -515,32 +660,31 @@ function initQuota(ctx) {
   }
 
   async function refresh() {
-    let cursorRaw = null;
-    let cpaData = null;
-
-    // Cursor
-    try {
-      const token = await readCursorToken();
-      if (token) {
-        const clientId = _secrets.cursorClientId || ctx.getQuotaPref("quotaCursorClientId");
-        cursorRaw = await fetchCursorUsage(token, clientId);
-      }
-    } catch (err) {
-      console.warn("[quota] Cursor fetch failed:", err.message);
-    }
-
-    // CPA（通过 api-call 代理获取真实额度）
     const cpaKey = _secrets.cpaKey || ctx.getQuotaPref("quotaCpaKey");
-    if (cpaKey) {
+    const cursorPromise = (async () => {
       try {
-        cpaData = await fetchFullCpaData(cpaKey);
+        const token = await readCursorToken();
+        if (!token) return null;
+        const clientId = _secrets.cursorClientId || ctx.getQuotaPref("quotaCursorClientId");
+        return await fetchCursorUsage(token, clientId);
       } catch (err) {
-        console.warn("[quota] CPA fetch failed:", err.message);
+        console.warn("[quota] Cursor fetch failed:", err.message);
+        return null;
       }
-    }
+    })();
+    const codexDirectPromise = fetchCodexQuotaDirect().catch((err) => {
+      console.warn("[quota] Codex direct fetch failed:", err.message);
+      return null;
+    });
+    const cpaPromise = cpaKey ? fetchFullCpaData(cpaKey).catch((err) => {
+      console.warn("[quota] CPA fetch failed:", err.message);
+      return null;
+    }) : Promise.resolve(null);
+
+    const [cursorRaw, codexDirect, cpaData] = await Promise.all([cursorPromise, codexDirectPromise, cpaPromise]);
 
     const cursorTotal = ctx.getQuotaPref("quotaCursorTotal") || 500;
-    _quotaData = buildQuotaData(cursorRaw, cpaData, cursorTotal);
+    _quotaData = buildQuotaData(cursorRaw, cpaData, codexDirect, cursorTotal);
     _lastRefreshAt = Date.now();
     console.log(`[quota] refreshed at ${new Date().toLocaleString("zh-CN", { hour12: false })}`);
     _notify();
@@ -575,4 +719,6 @@ module.exports.__test = {
   _buildAntigravityGroups,
   _isAgQuotaExhausted,
   _isCpaAuthEnabled,
+  _normalizeCodexAppServerData,
+  _normalizeCpaWindow,
 };

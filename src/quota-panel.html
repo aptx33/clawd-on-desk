@@ -438,27 +438,28 @@ function createMockQuotaData() {
       resetDate: addMinutes(20 * 1440 + 14 * 60 + 36),
       percent: 31,
     },
+    codex: [
+      {
+        source: "direct",
+        name: "当前登录",
+        plan: "pro",
+        resetCredits: 2,
+        limits: [
+          { limitId: "codex", limitName: null, usedPercent: 83, windowDurationMins: 10080, resetAt: now.getTime() + 5 * 1440 * 60000 },
+        ],
+      },
+      {
+        source: "cpa",
+        name: "codex-pro@example.com",
+        plan: "pro",
+        resetCredits: null,
+        limits: [
+          { limitId: "codex", limitName: null, usedPercent: 38, windowDurationMins: 300, resetAfterSeconds: 36 * 60 },
+          { limitId: "codex", limitName: null, usedPercent: 59, windowDurationMins: 10080, resetAfterSeconds: 2 * 1440 * 60 + 8 * 60 + 20 },
+        ],
+      },
+    ],
     cpa: {
-      codex: [
-        {
-          name: "codex-pro@example.com",
-          plan: "pro",
-          status: "active",
-          fiveHourUsedPct: 38,
-          fiveHourResetSec: 36 * 60,
-          weeklyUsedPct: 59,
-          weeklyResetSec: 2 * 1440 * 60 + 8 * 60 + 20,
-        },
-        {
-          name: "team-account@example.com",
-          plan: "team",
-          status: "active",
-          fiveHourUsedPct: 12,
-          fiveHourResetSec: 4 * 60 + 12,
-          weeklyUsedPct: 27,
-          weeklyResetSec: 5 * 1440 * 60 + 3 * 60 + 8,
-        },
-      ],
       antigravity: [
         {
           name: "antigravity-demo@example.com",
@@ -505,6 +506,16 @@ function makeBar(label, percent, valueText) {
         <div class="bar-fill ${colorClass}" style="width:${fillW}%"></div>
       </div>
     </div>`;
+}
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[char]);
 }
 
 const RESET_ICON_PATH = [
@@ -616,37 +627,55 @@ function formatResetDateTime(seconds) {
   return `${mm}/${dd} ${hh}:${mi}`;
 }
 
-function renderCodex(cpaData) {
-  if (!cpaData) return '<div class="status-msg">CPA 未运行</div>';
-  const codexList = cpaData.codex || [];
-  if (codexList.length === 0) return '<div class="status-msg">无 Codex 凭证</div>';
+function formatCodexWindowDuration(minutes) {
+  if (!Number.isFinite(minutes) || minutes <= 0) return '';
+  if (minutes % 10080 === 0) return `${minutes / 10080} 周`;
+  if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
+  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
+  return `${minutes} 分钟`;
+}
+
+function codexLimitResetEpoch(limit) {
+  if (Number.isFinite(limit.resetAt) && limit.resetAt > 0) return limit.resetAt;
+  if (Number.isFinite(limit.resetAfterSeconds) && limit.resetAfterSeconds > 0) return resetSecToEpoch(limit.resetAfterSeconds);
+  return 0;
+}
+
+function renderCodex(codexList) {
+  if (!Array.isArray(codexList) || codexList.length === 0) {
+    return '<div class="status-msg">未检测到 Codex 直连登录或 CPA 凭证</div>';
+  }
 
   let html = '';
   for (const cred of codexList) {
     const planLabel = cred.plan ? cred.plan.charAt(0).toUpperCase() + cred.plan.slice(1) : "";
     const planKey = (cred.plan || "").toLowerCase();
     const planClass = ["team", "pro", "free"].includes(planKey) ? ` cred-plan-${planKey}` : "";
+    const sourceLabel = cred.source === "direct" ? "直连" : "CPA";
 
     html += `<div class="section-header">
       <span class="section-dot" style="background:var(--dot-codex)"></span>
       <span class="section-title">Codex</span>
-      <span class="section-account">${cred.name}${planLabel ? `<span class="cred-plan${planClass}">${planLabel}</span>` : ''}</span>
+      <span class="section-account">${escapeHtml(cred.name || "未知账号")}</span>
+      <span class="cred-plan">${sourceLabel}</span>
+      ${planLabel ? `<span class="cred-plan${planClass}">${escapeHtml(planLabel)}</span>` : ''}
     </div>`;
 
-    // 5 小时限额
-    if (cred.fiveHourUsedPct != null) {
-      const remaining = Math.max(0, 100 - cred.fiveHourUsedPct);
-      const resetCountdown = cred.fiveHourResetSec ? resetCountdownMarkup(formatResetLabel(cred.fiveHourResetSec)) : '';
-      const resetTime = formatResetDateTime(cred.fiveHourResetSec);
-      html += makeBar(`5 小时限额${resetCountdown}`, remaining, `${remaining}%${resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : ''}`);
+    for (const limit of cred.limits || []) {
+      if (typeof limit.usedPercent !== "number") continue;
+      const remaining = Math.max(0, 100 - limit.usedPercent);
+      const windowLabel = formatCodexWindowDuration(limit.windowDurationMins);
+      const namePrefix = limit.limitName ? `${escapeHtml(limit.limitName)} · ` : '';
+      const resetEpoch = codexLimitResetEpoch(limit);
+      const resetCountdown = resetEpoch ? resetCountdownMarkup(formatResetDurationFromEpoch(resetEpoch)) : '';
+      const resetTime = resetEpoch ? formatResetDateShort(new Date(resetEpoch).toISOString()) : '';
+      html += makeBar(`${namePrefix}${windowLabel ? `${windowLabel}限额` : '使用限额'}${resetCountdown}`, remaining,
+        `${remaining}%${resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : ''}`);
     }
 
-    // 周限额
-    if (cred.weeklyUsedPct != null) {
-      const remaining = Math.max(0, 100 - cred.weeklyUsedPct);
-      const resetCountdown = cred.weeklyResetSec ? resetCountdownMarkup(formatResetLabel(cred.weeklyResetSec)) : '';
-      const resetTime = formatResetDateTime(cred.weeklyResetSec);
-      html += makeBar(`周限额${resetCountdown}`, remaining, `${remaining}%${resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : ''}`);
+    // 官方返回的是可用额度重置次数，不等同于账户 Credits 余额
+    if (Number.isInteger(cred.resetCredits)) {
+      html += `<div class="cursor-stats"><span class="stat-chip">可用重置 <span class="stat-num">${cred.resetCredits}</span> 次</span></div>`;
     }
   }
   return html;
@@ -719,7 +748,7 @@ function render() {
   }
   if (config.quotaShowCodex) {
     anyVisible = true;
-    sections.push(`<div class="section" data-section="codex">${renderCodex(quotaData && quotaData.cpa)}</div>`);
+    sections.push(`<div class="section" data-section="codex">${renderCodex(quotaData && quotaData.codex)}</div>`);
   }
   if (config.quotaShowAntigravity) {
     anyVisible = true;

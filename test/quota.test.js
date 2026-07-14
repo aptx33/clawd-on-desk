@@ -96,3 +96,59 @@ describe("_isCpaAuthEnabled", () => {
     assert.strictEqual(quota.__test._isCpaAuthEnabled({ provider: "codex", disabled: false, status: "active" }), true);
   });
 });
+
+describe("Codex 额度标准化", () => {
+  it("直连额度按实际窗口时长只保留主 Codex 额度", () => {
+    const result = quota.__test._normalizeCodexAppServerData({
+      account: { type: "chatgpt", email: "direct@example.com", planType: "pro" },
+    }, {
+      rateLimits: {
+        limitId: "codex",
+        planType: "pro",
+        primary: { usedPercent: 83, windowDurationMins: 10080, resetsAt: 1784502182 },
+        secondary: null,
+      },
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          primary: { usedPercent: 83, windowDurationMins: 10080, resetsAt: 1784502182 },
+        },
+        codex_bengalfox: {
+          limitId: "codex_bengalfox",
+          limitName: "GPT-5.3-Codex-Spark",
+          primary: { usedPercent: 0, windowDurationMins: 10080, resetsAt: 1784557150 },
+        },
+      },
+      rateLimitResetCredits: { availableCount: 2 },
+    });
+
+    assert.strictEqual(result.source, "direct");
+    assert.strictEqual(result.name, "direct@example.com");
+    assert.strictEqual(result.plan, "pro");
+    assert.strictEqual(result.resetCredits, 2);
+    assert.strictEqual(result.limits.length, 1, "不应展示 Spark 等独立模型额度桶");
+    assert.deepStrictEqual(result.limits[0], {
+      limitId: "codex",
+      limitName: null,
+      usedPercent: 83,
+      windowDurationMins: 10080,
+      resetAt: 1784502182000,
+    });
+  });
+
+  it("CPA 主窗口按接口返回时长识别周额度，不固定解释为 5 小时", () => {
+    const result = quota.__test._normalizeCpaWindow({
+      used_percent: 83,
+      limit_window_seconds: 604800,
+      reset_after_seconds: 3600,
+    }, null);
+
+    assert.deepStrictEqual(result, {
+      limitId: "codex",
+      limitName: null,
+      usedPercent: 83,
+      windowDurationMins: 10080,
+      resetAfterSeconds: 3600,
+    });
+  });
+});
