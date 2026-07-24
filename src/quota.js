@@ -14,6 +14,11 @@ const { execFile, spawn } = require("child_process");
 
 const isMac = process.platform === "darwin";
 
+// 中国法定节假日：按年缓存在 userData，不进仓库
+const _holidayDaysByYear = new Map();
+const HOLIDAY_CDN_URL = (year) => `https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/${year}.json`;
+const HOLIDAY_GITHUB_URL = (year) => `https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/${year}.json`;
+
 // ── Cursor token from local SQLite ──
 
 const CURSOR_DB_PATH = isMac
@@ -236,13 +241,23 @@ function _appendCodexSnapshotLimits(target, snapshot) {
   }
 }
 
-// 面板只展示主 Codex 额度，独立模型额度桶不在这里混合展示
+// 主 Codex 额度 + 带 limitName 的独立模型额度桶（如 Spark）
 function _normalizeCodexAppServerData(accountResponse, rateLimitsResponse) {
   const mainSnapshot = rateLimitsResponse?.rateLimits;
   if (!mainSnapshot) return null;
 
   const limits = [];
   _appendCodexSnapshotLimits(limits, mainSnapshot);
+
+  const mainLimitId = mainSnapshot.limitId || "codex";
+  const byLimitId = rateLimitsResponse?.rateLimitsByLimitId;
+  if (byLimitId && typeof byLimitId === "object") {
+    for (const [limitId, snapshot] of Object.entries(byLimitId)) {
+      if (!snapshot || !snapshot.limitName) continue;
+      if (limitId === mainLimitId || snapshot.limitId === mainLimitId) continue;
+      _appendCodexSnapshotLimits(limits, snapshot);
+    }
+  }
 
   const account = accountResponse?.account;
   const resetCredits = rateLimitsResponse.rateLimitResetCredits?.availableCount;
@@ -556,6 +571,168 @@ async function fetchFullCpaData(managementKey) {
 
 // ── Data model ──
 
+function _formatLocalDateKey(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function _getHolidayCacheDir() {
+  try {
+    const { app } = require("electron");
+    return path.join(app.getPath("userData"), "quota-cn-holidays");
+  } catch {
+    return null;
+  }
+}
+
+function _holidayYearCachePath(year) {
+  const dir = _getHolidayCacheDir();
+  return dir ? path.join(dir, `${year}.json`) : null;
+}
+
+function _parseHolidayCnDays(payload) {
+  const days = {};
+  if (!payload || !Array.isArray(payload.days)) return days;
+  for (const entry of payload.days) {
+    if (!entry || typeof entry.date !== "string") continue;
+    days[entry.date] = !!entry.isOffDay;
+  }
+  return days;
+}
+
+function _loadHolidayYearFromDisk(year) {
+  const filePath = _holidayYearCachePath(year);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+function _saveHolidayYearToDisk(year, days) {
+  const dir = _getHolidayCacheDir();
+  const filePath = _holidayYearCachePath(year);
+  if (!dir || !filePath) return;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(filePath, `${JSON.stringify(days)}\n`, "utf8");
+  } catch (err) {
+    console.warn(`[quota] holiday cache write failed (${year}):`, err.message);
+  }
+}
+
+async function _fetchHolidayYear(year) {
+  const urls = [HOLIDAY_CDN_URL(year), HOLIDAY_GITHUB_URL(year)];
+  let lastErr = null;
+  for (const url of urls) {
+    try {
+      const payload = await httpGet(url, { "User-Agent": "clawd-on-desk" });
+      const days = _parseHolidayCnDays(payload);
+      if (Object.keys(days).length === 0 && (!payload || !Array.isArray(payload.days))) {
+        throw new Error(`empty holiday payload for ${year}`);
+      }
+      return days;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error(`holiday fetch failed for ${year}`);
+}
+
+async function ensureHolidayYears(years) {
+  const list = [...new Set((years || []).map((y) => Number(y)).filter((y) => Number.isInteger(y) && y > 1970))];
+  await Promise.all(list.map(async (year) => {
+    if (_holidayDaysByYear.has(year)) return;
+    const fromDisk = _loadHolidayYearFromDisk(year);
+    if (fromDisk) {
+      _holidayDaysByYear.set(year, fromDisk);
+      return;
+    }
+    try {
+      const days = await _fetchHolidayYear(year);
+      _holidayDaysByYear.set(year, days);
+      _saveHolidayYearToDisk(year, days);
+    } catch (err) {
+      console.warn(`[quota] holiday year ${year} unavailable:`, err.message);
+    }
+  }));
+}
+
+function _pruneHolidayCache(keepYears) {
+  const dir = _getHolidayCacheDir();
+  if (!dir || !fs.existsSync(dir)) return;
+  const keep = new Set((keepYears || []).map((y) => String(y)));
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const m = /^(\d{4})\.json$/.exec(name);
+      if (!m) continue;
+      if (keep.has(m[1])) continue;
+      try { fs.unlinkSync(path.join(dir, name)); } catch {}
+      _holidayDaysByYear.delete(Number(m[1]));
+    }
+  } catch {}
+}
+
+function _yearsInRange(start, end) {
+  if (!(start instanceof Date) || !(end instanceof Date) || !(start < end)) return [];
+  const lastInclusive = new Date(end.getTime() - 1);
+  const years = [];
+  for (let year = start.getFullYear(); year <= lastInclusive.getFullYear(); year += 1) {
+    years.push(year);
+  }
+  return years;
+}
+
+function _cursorHolidayYears(cursorRaw) {
+  if (!cursorRaw || typeof cursorRaw !== "object" || !cursorRaw.startOfMonth) return [];
+  const startOfMonth = new Date(cursorRaw.startOfMonth);
+  if (Number.isNaN(startOfMonth.getTime())) return [];
+  const resetDate = new Date(startOfMonth);
+  resetDate.setMonth(resetDate.getMonth() + 1);
+  const now = new Date(Date.now());
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (!(startOfToday < resetDate)) return [];
+  return _yearsInRange(startOfToday, resetDate);
+}
+
+// 中国工作日：有该年国务院表则优先；无表或未标注日再按周一到周五（含调休上班）
+function _isChineseWorkday(date) {
+  const key = _formatLocalDateKey(date);
+  const yearDays = _holidayDaysByYear.get(date.getFullYear());
+  if (yearDays && Object.prototype.hasOwnProperty.call(yearDays, key)) {
+    return yearDays[key] === false;
+  }
+  const day = date.getDay();
+  return day !== 0 && day !== 6;
+}
+
+// 统计 [start, end) 本地日历日内的中国工作日数
+function _countWeekdays(start, end) {
+  if (!(start instanceof Date) || !(end instanceof Date) || !(start < end)) return 0;
+  const cursor = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+  const endDay = new Date(end.getFullYear(), end.getMonth(), end.getDate());
+  let count = 0;
+  while (cursor < endDay) {
+    if (_isChineseWorkday(cursor)) count += 1;
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return count;
+}
+
+function _setHolidayDaysForTest(year, days) {
+  if (days == null) _holidayDaysByYear.delete(year);
+  else _holidayDaysByYear.set(year, days);
+}
+
+function _clearHolidayDaysForTest() {
+  _holidayDaysByYear.clear();
+}
+
 function buildQuotaData(cursorRaw, cpaData, codexDirect, cursorTotal) {
   const result = { cursor: null, codex: [], cpa: null, updatedAt: Date.now() };
 
@@ -572,13 +749,22 @@ function buildQuotaData(cursorRaw, cpaData, codexDirect, cursorTotal) {
     const startOfMonth = cursorRaw.startOfMonth ? new Date(cursorRaw.startOfMonth) : null;
     let daysRemaining = 0;
     let resetDate = null;
+    let workdayAvg = 0;
     if (startOfMonth) {
       resetDate = new Date(startOfMonth);
       resetDate.setMonth(resetDate.getMonth() + 1);
       daysRemaining = Math.max(0, Math.ceil((resetDate - Date.now()) / 86400000));
     }
     const remaining = Math.max(0, maxUsage - totalUsed);
-    const dailyAvg = daysRemaining > 0 ? +(remaining / daysRemaining).toFixed(1) : 0;
+    // 日均：剩余额度 / 距重置的自然日天数（周期 = startOfMonth 起一个自然月），四舍五入为整数次
+    const dailyAvg = daysRemaining > 0 ? Math.round(remaining / daysRemaining) : 0;
+    // 工作日均：按国务院放假/调休后的真实剩余工作日均摊（无表则退回周一到周五）
+    if (resetDate) {
+      const now = new Date(Date.now());
+      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const workdaysRemaining = _countWeekdays(startOfToday, resetDate);
+      workdayAvg = workdaysRemaining > 0 ? Math.round(remaining / workdaysRemaining) : 0;
+    }
 
     result.cursor = {
       used: totalUsed,
@@ -586,6 +772,7 @@ function buildQuotaData(cursorRaw, cpaData, codexDirect, cursorTotal) {
       remaining,
       daysRemaining,
       dailyAvg,
+      workdayAvg,
       resetDate: resetDate ? resetDate.toISOString() : null,
       percent: maxUsage > 0 ? Math.round((totalUsed / maxUsage) * 100) : 0,
     };
@@ -683,6 +870,12 @@ function initQuota(ctx) {
 
     const [cursorRaw, codexDirect, cpaData] = await Promise.all([cursorPromise, codexDirectPromise, cpaPromise]);
 
+    const holidayYears = _cursorHolidayYears(cursorRaw);
+    if (holidayYears.length > 0) {
+      await ensureHolidayYears(holidayYears);
+      _pruneHolidayCache(holidayYears);
+    }
+
     const cursorTotal = ctx.getQuotaPref("quotaCursorTotal") || 500;
     _quotaData = buildQuotaData(cursorRaw, cpaData, codexDirect, cursorTotal);
     _lastRefreshAt = Date.now();
@@ -721,4 +914,13 @@ module.exports.__test = {
   _isCpaAuthEnabled,
   _normalizeCodexAppServerData,
   _normalizeCpaWindow,
+  _countWeekdays,
+  _isChineseWorkday,
+  _yearsInRange,
+  _cursorHolidayYears,
+  _parseHolidayCnDays,
+  _setHolidayDaysForTest,
+  _clearHolidayDaysForTest,
+  ensureHolidayYears,
+  buildQuotaData,
 };

@@ -281,6 +281,11 @@ html, body {
   flex-wrap: wrap;
 }
 
+/* 「可用重置」与下方 Spark 等模型限额行之间留一点空隙 */
+.cursor-stats + .bar-row {
+  margin-top: 8px;
+}
+
 .stat-chip {
   display: inline-flex;
   align-items: center;
@@ -434,7 +439,8 @@ function createMockQuotaData() {
       total: 500,
       remaining: 345,
       daysRemaining: 20,
-      dailyAvg: 16.4,
+      dailyAvg: 16,
+      workdayAvg: 23,
       resetDate: addMinutes(20 * 1440 + 14 * 60 + 36),
       percent: 31,
     },
@@ -446,6 +452,7 @@ function createMockQuotaData() {
         resetCredits: 2,
         limits: [
           { limitId: "codex", limitName: null, usedPercent: 83, windowDurationMins: 10080, resetAt: now.getTime() + 5 * 1440 * 60000 },
+          { limitId: "codex_bengalfox", limitName: "GPT-5.3-Codex-Spark", usedPercent: 83, windowDurationMins: 10080, resetAt: now.getTime() + 5 * 1440 * 60000 },
         ],
       },
       {
@@ -551,6 +558,7 @@ function renderCursor(data) {
     <div class="cursor-stats">
       <span class="stat-chip">剩余 <span class="stat-num">${data.remaining}</span> 次</span>
       <span class="stat-chip">日均 <span class="stat-num">${data.dailyAvg}</span> 次</span>
+      <span class="stat-chip">工作日均 <span class="stat-num">${data.workdayAvg ?? 0}</span> 次</span>
     </div>`;
 }
 
@@ -641,6 +649,29 @@ function codexLimitResetEpoch(limit) {
   return 0;
 }
 
+// 独立模型额度桶的展示名；Spark 固定为「5.3 Codex Spark」
+function formatCodexModelDisplayName(limitName) {
+  if (!limitName) return "";
+  const normalized = String(limitName).trim().toLowerCase().replace(/\s+/g, "-");
+  if (normalized === "gpt-5.3-codex-spark") return "5.3 Codex Spark";
+  return String(limitName).replace(/^GPT-/i, "").replace(/-/g, " ");
+}
+
+function renderCodexLimitBar(limit, labelOverride) {
+  if (typeof limit.usedPercent !== "number") return "";
+  const remaining = Math.max(0, 100 - limit.usedPercent);
+  const windowLabel = formatCodexWindowDuration(limit.windowDurationMins);
+  const resetEpoch = codexLimitResetEpoch(limit);
+  const resetCountdown = resetEpoch ? resetCountdownMarkup(formatResetDurationFromEpoch(resetEpoch)) : "";
+  const resetTime = resetEpoch ? formatResetDateShort(new Date(resetEpoch).toISOString()) : "";
+  const label = labelOverride || (windowLabel ? `${windowLabel}限额` : "使用限额");
+  return makeBar(
+    `${label}${resetCountdown}`,
+    remaining,
+    `${remaining}%${resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : ""}`
+  );
+}
+
 function renderCodex(codexList) {
   if (!Array.isArray(codexList) || codexList.length === 0) {
     return '<div class="status-msg">未检测到 Codex 直连登录或 CPA 凭证</div>';
@@ -652,6 +683,13 @@ function renderCodex(codexList) {
     const planKey = (cred.plan || "").toLowerCase();
     const planClass = ["team", "pro", "free"].includes(planKey) ? ` cred-plan-${planKey}` : "";
     const sourceLabel = cred.source === "direct" ? "直连" : "CPA";
+    const mainLimits = [];
+    const modelLimits = [];
+    for (const limit of cred.limits || []) {
+      if (typeof limit.usedPercent !== "number") continue;
+      if (limit.limitName) modelLimits.push(limit);
+      else mainLimits.push(limit);
+    }
 
     html += `<div class="section-header">
       <span class="section-dot" style="background:var(--dot-codex)"></span>
@@ -661,21 +699,18 @@ function renderCodex(codexList) {
       ${planLabel ? `<span class="cred-plan${planClass}">${escapeHtml(planLabel)}</span>` : ''}
     </div>`;
 
-    for (const limit of cred.limits || []) {
-      if (typeof limit.usedPercent !== "number") continue;
-      const remaining = Math.max(0, 100 - limit.usedPercent);
-      const windowLabel = formatCodexWindowDuration(limit.windowDurationMins);
-      const namePrefix = limit.limitName ? `${escapeHtml(limit.limitName)} · ` : '';
-      const resetEpoch = codexLimitResetEpoch(limit);
-      const resetCountdown = resetEpoch ? resetCountdownMarkup(formatResetDurationFromEpoch(resetEpoch)) : '';
-      const resetTime = resetEpoch ? formatResetDateShort(new Date(resetEpoch).toISOString()) : '';
-      html += makeBar(`${namePrefix}${windowLabel ? `${windowLabel}限额` : '使用限额'}${resetCountdown}`, remaining,
-        `${remaining}%${resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : ''}`);
+    for (const limit of mainLimits) {
+      html += renderCodexLimitBar(limit);
     }
 
     // 官方返回的是可用额度重置次数，不等同于账户 Credits 余额
     if (Number.isInteger(cred.resetCredits)) {
       html += `<div class="cursor-stats"><span class="stat-chip">可用重置 <span class="stat-num">${cred.resetCredits}</span> 次</span></div>`;
+    }
+
+    // 账号下独立模型额度：与 Antigravity 相同，左侧模型名 + 倒计时，不再重复「1 周限额」
+    for (const limit of modelLimits) {
+      html += renderCodexLimitBar(limit, escapeHtml(formatCodexModelDisplayName(limit.limitName)));
     }
   }
   return html;

@@ -98,7 +98,7 @@ describe("_isCpaAuthEnabled", () => {
 });
 
 describe("Codex 额度标准化", () => {
-  it("直连额度按实际窗口时长只保留主 Codex 额度", () => {
+  it("直连额度保留主 Codex，并附带 Spark 等独立模型额度桶", () => {
     const result = quota.__test._normalizeCodexAppServerData({
       account: { type: "chatgpt", email: "direct@example.com", planType: "pro" },
     }, {
@@ -126,13 +126,20 @@ describe("Codex 额度标准化", () => {
     assert.strictEqual(result.name, "direct@example.com");
     assert.strictEqual(result.plan, "pro");
     assert.strictEqual(result.resetCredits, 2);
-    assert.strictEqual(result.limits.length, 1, "不应展示 Spark 等独立模型额度桶");
+    assert.strictEqual(result.limits.length, 2, "应同时展示主 Codex 与 Spark 额度桶");
     assert.deepStrictEqual(result.limits[0], {
       limitId: "codex",
       limitName: null,
       usedPercent: 83,
       windowDurationMins: 10080,
       resetAt: 1784502182000,
+    });
+    assert.deepStrictEqual(result.limits[1], {
+      limitId: "codex_bengalfox",
+      limitName: "GPT-5.3-Codex-Spark",
+      usedPercent: 0,
+      windowDurationMins: 10080,
+      resetAt: 1784557150000,
     });
   });
 
@@ -150,5 +157,101 @@ describe("Codex 额度标准化", () => {
       windowDurationMins: 10080,
       resetAfterSeconds: 3600,
     });
+  });
+});
+
+describe("_countWeekdays", () => {
+  it("无节假日表时只统计周一到周五", () => {
+    quota.__test._clearHolidayDaysForTest();
+    // 2026-07-20 周一 → 2026-07-27 周一，含 5 个工作日
+    const start = new Date(2026, 6, 20);
+    const end = new Date(2026, 6, 27);
+    assert.strictEqual(quota.__test._countWeekdays(start, end), 5);
+  });
+
+  it("注入国务院表后排除法定节假日，并计入调休上班日", () => {
+    quota.__test._clearHolidayDaysForTest();
+    // 2026 国庆：10-01~10-07 放假；9-26、10-10 调休上班
+    quota.__test._setHolidayDaysForTest(2026, {
+      "2026-09-26": false,
+      "2026-10-01": true,
+      "2026-10-02": true,
+      "2026-10-03": true,
+      "2026-10-04": true,
+      "2026-10-05": true,
+      "2026-10-06": true,
+      "2026-10-07": true,
+      "2026-10-10": false,
+    });
+    assert.strictEqual(quota.__test._isChineseWorkday(new Date(2026, 9, 1)), false);
+    assert.strictEqual(quota.__test._isChineseWorkday(new Date(2026, 8, 26)), true);
+    assert.strictEqual(quota.__test._isChineseWorkday(new Date(2026, 9, 10)), true);
+    // 9-28 周一到 10-12 周一：9/28-30 三天 + 10/08-09 两天 + 10/10 调休 = 6
+    const start = new Date(2026, 8, 28);
+    const end = new Date(2026, 9, 12);
+    assert.strictEqual(quota.__test._countWeekdays(start, end), 6);
+    quota.__test._clearHolidayDaysForTest();
+  });
+
+  it("解析 holiday-cn days 为 isOffDay 映射", () => {
+    const days = quota.__test._parseHolidayCnDays({
+      days: [
+        { date: "2026-10-01", isOffDay: true },
+        { date: "2026-10-10", isOffDay: false },
+      ],
+    });
+    assert.deepStrictEqual(days, {
+      "2026-10-01": true,
+      "2026-10-10": false,
+    });
+  });
+});
+
+describe("Cursor 工作日均", () => {
+  it("按周期内真实剩余工作日均摊剩余额度", () => {
+    quota.__test._clearHolidayDaysForTest();
+    const startOfMonth = new Date(2026, 6, 14, 2, 17, 0); // 2026-07-14
+    const resetDate = new Date(2026, 7, 14, 2, 17, 0); // 2026-08-14
+    // 冻结「今天」为 2026-07-24 周五，剩余工作日 = 7/24..8/13 中的工作日
+    const realNow = Date.now;
+    Date.now = () => new Date(2026, 6, 24, 12, 0, 0).getTime();
+    try {
+      const workdaysRemaining = quota.__test._countWeekdays(
+        new Date(2026, 6, 24),
+        resetDate
+      );
+      const result = quota.__test.buildQuotaData({
+        startOfMonth: startOfMonth.toISOString(),
+        "gpt-4": { numRequests: 155, maxRequestUsage: 500 },
+      }, null, null, 500);
+
+      assert.ok(workdaysRemaining > 0);
+      assert.strictEqual(result.cursor.remaining, 345);
+      assert.strictEqual(result.cursor.workdayAvg, Math.round(345 / workdaysRemaining));
+      assert.strictEqual(
+        result.cursor.dailyAvg,
+        Math.round(345 / Math.ceil((resetDate - Date.now()) / 86400000))
+      );
+      assert.deepStrictEqual(
+        quota.__test._cursorHolidayYears({ startOfMonth: startOfMonth.toISOString() }),
+        [2026]
+      );
+    } finally {
+      Date.now = realNow;
+      quota.__test._clearHolidayDaysForTest();
+    }
+  });
+
+  it("跨年账单区间需要两年节假日", () => {
+    const realNow = Date.now;
+    Date.now = () => new Date(2026, 11, 20, 12, 0, 0).getTime();
+    try {
+      const years = quota.__test._cursorHolidayYears({
+        startOfMonth: new Date(2026, 11, 20).toISOString(),
+      });
+      assert.deepStrictEqual(years, [2026, 2027]);
+    } finally {
+      Date.now = realNow;
+    }
   });
 });
