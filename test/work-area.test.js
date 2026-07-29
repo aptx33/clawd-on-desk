@@ -95,6 +95,19 @@ describe("computeLooseClamp", () => {
     assert.strictEqual(result.x, -50);
   });
 
+  it("supports a larger left overhang without changing the other edges", () => {
+    const displays = [display(0, 0, 1920, 1080)];
+    const result = computeLooseClamp(displays, null, -200, 100, 200, 200, {
+      leftMarginRatio: 0.45,
+    });
+    assert.strictEqual(result.x, -90);
+
+    const rightResult = computeLooseClamp(displays, null, 2000, 100, 200, 200, {
+      leftMarginRatio: 0.45,
+    });
+    assert.strictEqual(rightResult.x, 1770);
+  });
+
   it("uses workArea by default when clamping near a bottom Dock", () => {
     const d = displayWithBounds(wa(0, 0, 1440, 900), wa(0, 0, 1440, 840));
     const result = computeLooseClamp([d], null, 100, 870, 100, 100);

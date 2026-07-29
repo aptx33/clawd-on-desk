@@ -63,8 +63,12 @@ function computeLooseClamp(displays, primaryWa, x, y, w, h, options = {}) {
     maxY = wa.y + wa.height;
   }
   const margin = Math.round(w * 0.25);
+  const leftMarginRatio = Number.isFinite(options.leftMarginRatio)
+    ? Math.max(0, options.leftMarginRatio)
+    : 0.25;
+  const leftMargin = Math.round(w * leftMarginRatio);
   return {
-    x: Math.max(minX - margin, Math.min(x, maxX - w + margin)),
+    x: Math.max(minX - leftMargin, Math.min(x, maxX - w + margin)),
     y: Math.max(minY - margin, Math.min(y, maxY - h + margin)),
   };
 }

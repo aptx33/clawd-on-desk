@@ -13,6 +13,10 @@ const HOVER_HIDE_DELAY = 500;
 const HOVER_PANEL_LEFT_SHIFT = 72;
 const TRAY_REOPEN_GUARD_MS = 300;
 const MAC_TOPMOST_LEVEL = "pop-up-menu";
+const COMPACT_MAX_HEIGHT = 65;
+const COMPACT_MAX_WIDTH = 45;
+const COMPACT_MIN_WIDTH = 45;
+const COMPACT_GAP = 3;
 
 function canShowHover(ctx) {
   if (ctx.miniMode) return false;
@@ -20,14 +24,104 @@ function canShowHover(ctx) {
   return true;
 }
 
+function canShowCompact(ctx, panelMode = null) {
+  return panelMode !== "tray" && canShowHover(ctx);
+}
+
+function getCompactQuotaSummary(data) {
+  const cursorRemaining = Number.isFinite(data?.cursor?.remaining)
+    ? String(Math.max(0, Math.round(data.cursor.remaining)))
+    : "--";
+  let codexRemaining = "--";
+
+  for (const credential of data?.codex || []) {
+    const weeklyLimit = (credential?.limits || []).find((limit) =>
+      !limit.limitName
+      && Number.isFinite(limit.windowDurationMins)
+      && Math.round(limit.windowDurationMins) === 10080
+      && Number.isFinite(limit.usedPercent)
+    );
+    if (!weeklyLimit) continue;
+    codexRemaining = `${Math.max(0, Math.min(100, Math.round(100 - weeklyLimit.usedPercent)))}%`;
+    break;
+  }
+
+  return { cursorRemaining, codexRemaining };
+}
+
+function getCompactBubbleSize(petVisibleHeight) {
+  const safeHeight = Number.isFinite(petVisibleHeight)
+    ? Math.max(1, Math.round(petVisibleHeight))
+    : COMPACT_MAX_HEIGHT;
+  const height = Math.min(COMPACT_MAX_HEIGHT, safeHeight);
+  const width = Math.max(COMPACT_MIN_WIDTH, Math.min(COMPACT_MAX_WIDTH, Math.round(height * 0.82)));
+  return { width, height };
+}
+
+function getCompactBubbleBounds(hitRect, petArea, size) {
+  const x = Math.round(hitRect.right + COMPACT_GAP);
+  let y = Math.round(hitRect.bottom - size.height);
+
+  y = Math.max(petArea.y, Math.min(y, petArea.y + petArea.height - size.height));
+  return { x, y, width: size.width, height: size.height };
+}
+
 module.exports = function initQuotaPanel(ctx) {
   let _panelWin = null;
+  let _compactWin = null;
+  let _compactReady = false;
   let _panelHeight = 400;
   let _hoverShowTimer = null;
   let _hoverHideTimer = null;
   let _mouseInPanel = false;
   let _mode = null; // "hover" | "tray"
   let _lastTrayHideTime = 0;
+  const petWin = ctx.win;
+
+  function _createCompactWindow() {
+    if (_compactWin && !_compactWin.isDestroyed()) return _compactWin;
+
+    _compactWin = new BrowserWindow({
+      width: COMPACT_MAX_WIDTH,
+      height: COMPACT_MAX_HEIGHT,
+      show: false,
+      frame: false,
+      transparent: true,
+      resizable: false,
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      focusable: false,
+      hasShadow: false,
+      fullscreenable: false,
+      enableLargerThanScreen: true,
+      webPreferences: {
+        preload: path.join(__dirname, "preload-quota-compact.js"),
+        contextIsolation: true,
+        nodeIntegration: false,
+        backgroundThrottling: false,
+      },
+    });
+    _compactWin.setIgnoreMouseEvents(true);
+
+    if (isMac) {
+      _compactWin.setAlwaysOnTop(true, MAC_TOPMOST_LEVEL);
+      try {
+        _compactWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      } catch {}
+    }
+
+    _compactWin.loadFile(path.join(__dirname, "quota-compact.html"));
+    _compactWin.webContents.on("did-finish-load", () => {
+      _compactReady = true;
+      _sendCompactData();
+      syncCompactVisibility();
+    });
+    _compactWin.on("closed", () => {
+      _compactWin = null;
+      _compactReady = false;
+    });
+    return _compactWin;
+  }
 
   function _createWindow() {
     if (_panelWin && !_panelWin.isDestroyed()) return _panelWin;
@@ -86,6 +180,11 @@ module.exports = function initQuotaPanel(ctx) {
     _panelWin.webContents.send("quota-data", data);
   }
 
+  function _sendCompactData() {
+    if (!_compactReady || !_compactWin || _compactWin.isDestroyed()) return;
+    _compactWin.webContents.send("quota-compact-data", getCompactQuotaSummary(ctx.getQuotaData()));
+  }
+
   function _sendConfig() {
     if (!_panelWin || _panelWin.isDestroyed()) return;
     _panelWin.webContents.send("quota-config", {
@@ -97,6 +196,39 @@ module.exports = function initQuotaPanel(ctx) {
   }
 
   // ── Positioning ──
+
+  function repositionCompact() {
+    if (!_compactWin || _compactWin.isDestroyed()) return;
+    const currentPetWin = ctx.win;
+    if (!currentPetWin || currentPetWin.isDestroyed()) return;
+
+    const bounds = currentPetWin.getBounds();
+    const hitRect = ctx.getHitRectScreen(bounds);
+    const visibleHeight = ctx.getPetVisibleHeight
+      ? ctx.getPetVisibleHeight(bounds)
+      : hitRect.bottom - hitRect.top;
+    const size = getCompactBubbleSize(visibleHeight);
+    const petArea = ctx.getNearestPetArea(
+      Math.round((hitRect.left + hitRect.right) / 2),
+      Math.round((hitRect.top + hitRect.bottom) / 2)
+    );
+    _compactWin.setBounds(getCompactBubbleBounds(hitRect, petArea, size));
+  }
+
+  function syncCompactVisibility() {
+    if (!_compactReady || !_compactWin || _compactWin.isDestroyed()) return;
+    if (!canShowCompact(ctx, _mode)) {
+      _compactWin.hide();
+      return;
+    }
+    repositionCompact();
+    if (!_compactWin.isVisible()) {
+      _compactWin.showInactive();
+      // macOS 的 showInactive() 会重置 NSWindowCollectionBehavior，
+      // 显示后重新应用桌宠同款跨 Space 常驻属性。
+      if (typeof ctx.reapplyMacVisibility === "function") ctx.reapplyMacVisibility();
+    }
+  }
 
   function _positionForHover() {
     if (!_panelWin || _panelWin.isDestroyed()) return;
@@ -155,6 +287,7 @@ module.exports = function initQuotaPanel(ctx) {
     _panelWin.setFocusable(false);
     _positionForHover();
     _panelWin.showInactive();
+    syncCompactVisibility();
     _sendData();
     ctx.refreshQuotaIfStale(600000);
   }
@@ -167,6 +300,7 @@ module.exports = function initQuotaPanel(ctx) {
     _positionForTray();
     _panelWin.show();
     _panelWin.focus();
+    syncCompactVisibility();
     _sendData();
     ctx.refreshQuotaIfStale(600000);
   }
@@ -181,6 +315,7 @@ module.exports = function initQuotaPanel(ctx) {
       _panelWin.hide();
     }
     _mode = null;
+    syncCompactVisibility();
   }
 
   function isVisible() {
@@ -269,7 +404,38 @@ module.exports = function initQuotaPanel(ctx) {
   });
 
   // ── Data update subscription ──
-  ctx.onQuotaUpdate(() => _sendData());
+  const unsubscribeQuota = ctx.onQuotaUpdate(() => {
+    _sendData();
+    _sendCompactData();
+  });
+
+  const syncCompact = () => syncCompactVisibility();
+  if (petWin && !petWin.isDestroyed()) {
+    petWin.on("move", syncCompact);
+    petWin.on("resize", syncCompact);
+    petWin.on("show", syncCompact);
+    petWin.on("hide", syncCompact);
+  }
+  screen.on("display-metrics-changed", syncCompact);
+  screen.on("display-added", syncCompact);
+  screen.on("display-removed", syncCompact);
+  _createCompactWindow();
+
+  function cleanup() {
+    _clearTimers();
+    unsubscribeQuota();
+    if (petWin && !petWin.isDestroyed()) {
+      petWin.removeListener("move", syncCompact);
+      petWin.removeListener("resize", syncCompact);
+      petWin.removeListener("show", syncCompact);
+      petWin.removeListener("hide", syncCompact);
+    }
+    screen.removeListener("display-metrics-changed", syncCompact);
+    screen.removeListener("display-added", syncCompact);
+    screen.removeListener("display-removed", syncCompact);
+    if (_compactWin && !_compactWin.isDestroyed()) _compactWin.destroy();
+    if (_panelWin && !_panelWin.isDestroyed()) _panelWin.destroy();
+  }
 
   return {
     showHover,
@@ -281,9 +447,17 @@ module.exports = function initQuotaPanel(ctx) {
     scheduleHoverHide,
     cancelHoverShow,
     sendData: _sendData,
+    getCompactWindow: () => _compactWin,
+    repositionCompact,
+    syncCompactVisibility,
+    cleanup,
   };
 };
 
 module.exports.__test = {
   canShowHover,
+  canShowCompact,
+  getCompactQuotaSummary,
+  getCompactBubbleSize,
+  getCompactBubbleBounds,
 };

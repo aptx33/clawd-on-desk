@@ -36,6 +36,8 @@ const SIZES = {
   M: { width: 280, height: 280 },
   L: { width: 360, height: 360 },
 };
+// SVG 左侧有较宽透明留白，需要更大的窗口越界量，角色本体才能像底部一样进入屏幕外。
+const PET_LEFT_OVERHANG_RATIO = 0.45;
 
 // ── Settings (prefs.js + settings-controller.js) ──
 //
@@ -320,6 +322,7 @@ function autoShowIfNeeded() {
   reapplyMacVisibility();
   applyPetOpacity();
   _autoHidden = false;
+  if (_quotaPanel) _quotaPanel.syncCompactVisibility();
   console.log("Clawd: auto-shown (activity detected)");
 }
 
@@ -352,6 +355,7 @@ function togglePetVisibility() {
     syncUpdateBubbleVisibility();
     reapplyMacVisibility();
     petHidden = false;
+    if (_quotaPanel) _quotaPanel.syncCompactVisibility();
   } else {
     win.hide();
     if (hitWin && !hitWin.isDestroyed()) hitWin.hide();
@@ -834,6 +838,9 @@ function reapplyMacVisibility() {
   };
   apply(win, { dockUnderlay: shouldLowerPetForDockUnderlay() });
   apply(hitWin, { dockUnderlay: shouldLowerPetForDockUnderlay() });
+  if (_quotaPanel) {
+    apply(_quotaPanel.getCompactWindow(), { dockUnderlay: shouldLowerPetForDockUnderlay() });
+  }
   for (const perm of pendingPermissions) apply(perm.bubble);
   apply(_updateBubble.getBubbleWindow());
   apply(contextMenuOwner);
@@ -1625,7 +1632,8 @@ function createWindow() {
     const { x, y } = win.getBounds();
     const size = getCurrentPixelSize();
     // During drag: allow free movement across screens, only prevent
-    // the pet from going completely off-screen (keep 25% visible).
+    // the pet from going completely off-screen. The left side has extra
+    // allowance because the SVG canvas contains transparent padding there.
     const newX = x + dx, newY = y + dy;
     const looseClamped = looseClampToDisplays(newX, newY, size.width, size.height);
     win.setBounds({ ...looseClamped, width: size.width, height: size.height });
@@ -1748,8 +1756,15 @@ function createWindow() {
     onQuotaUpdate: (fn) => _quotaModule.onUpdate(fn),
     popUpTrayMenu: () => popUpTrayMenu(),
     getHitRectScreen,
+    reapplyMacVisibility,
+    getPetVisibleHeight: (bounds) => {
+      const ratio = activeTheme?.layout?.visibleHeightRatio || 0.58;
+      return Math.max(1, Math.round(bounds.height * ratio));
+    },
     getNearestWorkArea,
+    getNearestPetArea,
   });
+  reapplyMacVisibility();
   _quotaModule.start();
 
   // ── Display change: re-clamp window to prevent off-screen ──
@@ -1849,12 +1864,15 @@ function getNearestPetArea(cx, cy) {
 // Loose clamp used during drag: union of all active pet areas as the boundary,
 // so the pet can freely cross between screens. Only prevents going fully off-screen.
 function looseClampToDisplays(x, y, w, h) {
-  return computeLooseClamp(screen.getAllDisplays(), getPrimaryPetAreaSafe(), x, y, w, h, { areaKind: getPetAreaKind() });
+  return computeLooseClamp(screen.getAllDisplays(), getPrimaryPetAreaSafe(), x, y, w, h, {
+    areaKind: getPetAreaKind(),
+    leftMarginRatio: PET_LEFT_OVERHANG_RATIO,
+  });
 }
 
 function clampToScreen(x, y, w, h) {
   const nearest = getNearestPetArea(x + w / 2, y + h / 2);
-  const mLeft  = Math.round(w * 0.25);
+  const mLeft  = Math.round(w * PET_LEFT_OVERHANG_RATIO);
   const mRight = Math.round(w * 0.25);
   const mTop   = Math.round(h * 0.6);
   let mBot = Math.round(h * 0.04);
@@ -1927,6 +1945,7 @@ function switchTheme(themeId) {
   _state.refreshTheme();
   _tick.refreshTheme();
   if (_mini.getMiniMode()) _mini.handleDisplayChange();
+  if (_quotaPanel) _quotaPanel.syncCompactVisibility();
 
   // 4. Reload both windows
   themeReloadInProgress = true;
@@ -2073,6 +2092,8 @@ if (!gotTheLock) {
     _perm.cleanup();
     _server.cleanup();
     _updateBubble.cleanup();
+    if (_quotaPanel) _quotaPanel.cleanup();
+    if (_quotaModule) _quotaModule.stop();
     _state.cleanup();
     _tick.cleanup();
     _mini.cleanup();

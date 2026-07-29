@@ -61,6 +61,11 @@ describe("prefs.getDefaults", () => {
     const d = prefs.getDefaults();
     assert.strictEqual(d.allowDockUnderlay, false);
   });
+
+  it("defaults quota refresh to ten minutes", () => {
+    const d = prefs.getDefaults();
+    assert.strictEqual(d.quotaRefreshInterval, 600000);
+  });
 });
 
 describe("prefs.validate", () => {
@@ -188,6 +193,24 @@ describe("prefs.migrate", () => {
     assert.strictEqual(upgraded.agents["claude-code"].enabled, false);
     assert.strictEqual(upgraded.quotaShowAntigravity, false);
     assert.strictEqual(upgraded.quotaShowGemini, false);
+  });
+
+  it("upgrades the old five-minute quota default to ten minutes", () => {
+    const upgraded = prefs.migrate({
+      version: 2,
+      quotaRefreshInterval: 300000,
+    });
+    assert.strictEqual(upgraded.version, prefs.CURRENT_VERSION);
+    assert.strictEqual(upgraded.quotaRefreshInterval, 600000);
+  });
+
+  it("preserves a custom quota refresh interval during migration", () => {
+    const upgraded = prefs.migrate({
+      version: 2,
+      quotaRefreshInterval: 900000,
+    });
+    assert.strictEqual(upgraded.version, prefs.CURRENT_VERSION);
+    assert.strictEqual(upgraded.quotaRefreshInterval, 900000);
   });
 
   it("backfills positionSaved=true for files with non-zero x/y", () => {

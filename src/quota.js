@@ -826,6 +826,7 @@ function _readSecrets() {
 
 function initQuota(ctx) {
   let _timer = null;
+  let _refreshPromise = null;
   let _lastRefreshAt = 0;
   let _quotaData = { cursor: null, codex: [], cpa: null, updatedAt: 0 };
   let _listeners = [];
@@ -847,6 +848,16 @@ function initQuota(ctx) {
   }
 
   async function refresh() {
+    if (_refreshPromise) return _refreshPromise;
+    _refreshPromise = _refresh();
+    try {
+      return await _refreshPromise;
+    } finally {
+      _refreshPromise = null;
+    }
+  }
+
+  async function _refresh() {
     const cpaKey = _secrets.cpaKey || ctx.getQuotaPref("quotaCpaKey");
     const cursorPromise = (async () => {
       try {
@@ -890,7 +901,11 @@ function initQuota(ctx) {
   }
 
   function start() {
+    if (_timer) return;
     refresh();
+    const configuredInterval = ctx.getQuotaPref("quotaRefreshInterval");
+    const refreshInterval = Number.isFinite(configuredInterval) ? configuredInterval : 600000;
+    _timer = setInterval(refresh, refreshInterval);
   }
 
   function stop() {

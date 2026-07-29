@@ -19,7 +19,7 @@
 const fs = require("fs");
 const path = require("path");
 
-const CURRENT_VERSION = 2;
+const CURRENT_VERSION = 3;
 
 // ── Schema ──
 // Each field has: type, default OR defaultFactory, optional enum/normalize/validate.
@@ -104,7 +104,7 @@ const SCHEMA = {
   quotaCursorClientId: { type: "string", default: "" },
   quotaRefreshInterval: {
     type: "number",
-    default: 300000,
+    default: 600000,
     validate: (v) => Number.isFinite(v) && v >= 30000 && v <= 3600000,
   },
   quotaCursorTotal: {
@@ -195,6 +195,13 @@ function migrate(raw) {
     out.quotaShowAntigravity = false;
     out.quotaShowGemini = false;
     out.version = 2;
+  }
+  if (out.version < 3) {
+    // 额度只用于概览展示，旧默认 5 分钟会让常驻气泡全天产生过多请求。
+    if (out.quotaRefreshInterval === undefined || out.quotaRefreshInterval === 300000) {
+      out.quotaRefreshInterval = 600000;
+    }
+    out.version = 3;
   }
   // Future migrations slot in here as `if (out.version < N) { ... out.version = N }`.
   return out;
