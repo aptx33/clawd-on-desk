@@ -8,6 +8,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const https = require("https");
 const http = require("http");
 const { execFile, spawn } = require("child_process");
@@ -25,40 +26,73 @@ const CURSOR_DB_PATH = isMac
   ? path.join(process.env.HOME || "", "Library/Application Support/Cursor/User/globalStorage/state.vscdb")
   : path.join(process.env.APPDATA || process.env.HOME || "", ".config/Cursor/User/globalStorage/state.vscdb");
 
-function readCursorToken() {
+// 新版 Cursor 用 Electron safeStorage 加密 token：cursor-safe-storage:v1:<base64(v10 + AES-128-CBC)>，
+// 密钥口令存放在 macOS 钥匙串 "Cursor Safe Storage"。口令在进程内缓存，避免每次刷新都访问钥匙串。
+const CURSOR_SAFE_PREFIX = "cursor-safe-storage:v1:";
+let _cursorSafeKey = null;
+const _cursorDecryptCache = new Map();
+
+function readCursorSafeKey() {
+  if (_cursorSafeKey) return Promise.resolve(_cursorSafeKey);
+  if (!isMac) return Promise.resolve(null);
   return new Promise((resolve) => {
-    if (!fs.existsSync(CURSOR_DB_PATH)) {
-      resolve(null);
-      return;
-    }
-    execFile("sqlite3", [CURSOR_DB_PATH, "SELECT value FROM itemTable WHERE key='cursorAuth/accessToken'"], {
-      timeout: 3000,
+    execFile("security", ["find-generic-password", "-w", "-s", "Cursor Safe Storage", "-a", "Cursor Key"], {
+      timeout: 30000,
     }, (err, stdout) => {
       if (err || !stdout || !stdout.trim()) {
+        console.warn("[quota] Cursor keychain read failed:", err ? err.message : "empty");
         resolve(null);
         return;
       }
-      resolve(stdout.trim());
+      _cursorSafeKey = crypto.pbkdf2Sync(stdout.trim(), "saltysalt", 1003, 16, "sha1");
+      resolve(_cursorSafeKey);
     });
   });
 }
 
-function readCursorRefreshToken() {
+async function decryptCursorValue(raw) {
+  if (!raw.startsWith(CURSOR_SAFE_PREFIX)) return raw;
+  if (_cursorDecryptCache.has(raw)) return _cursorDecryptCache.get(raw);
+  const key = await readCursorSafeKey();
+  if (!key) return null;
+  try {
+    const buf = Buffer.from(raw.slice(CURSOR_SAFE_PREFIX.length), "base64");
+    if (buf.subarray(0, 3).toString() !== "v10") return null;
+    const decipher = crypto.createDecipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20));
+    const plain = Buffer.concat([decipher.update(buf.subarray(3)), decipher.final()]).toString("utf8");
+    _cursorDecryptCache.clear();
+    _cursorDecryptCache.set(raw, plain);
+    return plain;
+  } catch (err) {
+    console.warn("[quota] Cursor token decrypt failed:", err.message);
+    return null;
+  }
+}
+
+function readCursorAuthValue(dbKey) {
   return new Promise((resolve) => {
     if (!fs.existsSync(CURSOR_DB_PATH)) {
       resolve(null);
       return;
     }
-    execFile("sqlite3", [CURSOR_DB_PATH, "SELECT value FROM itemTable WHERE key='cursorAuth/refreshToken'"], {
+    execFile("sqlite3", [CURSOR_DB_PATH, `SELECT value FROM itemTable WHERE key='${dbKey}'`], {
       timeout: 3000,
     }, (err, stdout) => {
       if (err || !stdout || !stdout.trim()) {
         resolve(null);
         return;
       }
-      resolve(stdout.trim());
+      decryptCursorValue(stdout.trim()).then(resolve, () => resolve(null));
     });
   });
+}
+
+function readCursorToken() {
+  return readCursorAuthValue("cursorAuth/accessToken");
+}
+
+function readCursorRefreshToken() {
+  return readCursorAuthValue("cursorAuth/refreshToken");
 }
 
 // ── HTTP helpers ──
@@ -141,10 +175,17 @@ async function fetchCursorUsage(accessToken, clientId) {
 // ── Codex direct quota fetch ──
 
 const CODEX_APP_SERVER_TIMEOUT_MS = 10000;
-const MAC_CODEX_PATH = "/Applications/ChatGPT.app/Contents/Resources/codex";
+const MAC_CODEX_PATHS = [
+  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+  "/Applications/ChatGPT.app/Contents/Resources/codex",
+];
 
 function _getCodexExecutable() {
-  if (isMac && fs.existsSync(MAC_CODEX_PATH)) return MAC_CODEX_PATH;
+  if (isMac) {
+    for (const codexPath of MAC_CODEX_PATHS) {
+      if (fs.existsSync(codexPath)) return codexPath;
+    }
+  }
   return "codex";
 }
 
@@ -870,16 +911,31 @@ function initQuota(ctx) {
         return null;
       }
     })();
-    const codexDirectPromise = fetchCodexQuotaDirect().catch((err) => {
-      console.warn("[quota] Codex direct fetch failed:", err.message);
-      return null;
-    });
-    const cpaPromise = cpaKey ? fetchFullCpaData(cpaKey).catch((err) => {
-      console.warn("[quota] CPA fetch failed:", err.message);
-      return null;
-    }) : Promise.resolve(null);
+    const codexDirectPromise = fetchCodexQuotaDirect()
+      .then((data) => ({ ok: true, data }))
+      .catch((err) => {
+        console.warn("[quota] Codex direct fetch failed:", err.message);
+        return { ok: false, data: null };
+      });
+    const cpaPromise = cpaKey
+      ? fetchFullCpaData(cpaKey)
+        .then((data) => ({ ok: true, data }))
+        .catch((err) => {
+          console.warn("[quota] CPA fetch failed:", err.message);
+          return { ok: false, data: null };
+        })
+      : Promise.resolve({ ok: true, data: null });
 
-    const [cursorRaw, codexDirect, cpaData] = await Promise.all([cursorPromise, codexDirectPromise, cpaPromise]);
+    const [cursorRaw, codexDirectResult, cpaResult] = await Promise.all([
+      cursorPromise,
+      codexDirectPromise,
+      cpaPromise,
+    ]);
+    // 网络/API 短暂失败时保留上次成功快照，避免自动刷新把有效额度覆盖为空。
+    // 成功返回 null（例如确实未登录）仍允许清空旧数据。
+    const previousDirect = _quotaData.codex.find((credential) => credential.source === "direct") || null;
+    const codexDirect = codexDirectResult.ok ? codexDirectResult.data : previousDirect;
+    const cpaData = cpaResult.ok ? cpaResult.data : _quotaData.cpa;
 
     const holidayYears = _cursorHolidayYears(cursorRaw);
     if (holidayYears.length > 0) {
