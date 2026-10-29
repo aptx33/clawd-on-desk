@@ -60,7 +60,7 @@ npm start
 ### 打包 macOS App
 
 ```bash
-npm run build:mac    # 同时生成 x64 和 arm64 的 DMG
+npm run build:mac    # 生成未压缩的 macOS arm64 .app
 ```
 
 ## 同步上游更新

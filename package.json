@@ -32,9 +32,8 @@
       "icon": "assets/icon.png",
       "target": [
         {
-          "target": "dmg",
+          "target": "dir",
           "arch": [
-            "x64",
             "arm64"
           ]
         }

@@ -60,7 +60,7 @@ npm start
 ### Build macOS App
 
 ```bash
-npm run build:mac    # DMG for both x64 and arm64
+npm run build:mac    # unpacked macOS arm64 .app
 ```
 
 ## Syncing with Upstream

@@ -11,7 +11,7 @@ Clawd 桌宠 — 一个 Electron 桌面宠物，通过 hook 系统和日志轮�
 ```bash
 npm start              # 启动 Electron 应用（开发模式）
 npm run build          # electron-builder 打包 Windows NSIS 安装包
-npm run build:mac      # electron-builder 打包 macOS DMG（x64 + arm64）
+npm run build:mac      # electron-builder 打包 macOS arm64 .app（不生成 DMG）
 npm run build:linux    # electron-builder 打包 Linux AppImage + deb
 npm run build:all      # 同时打包 Windows + macOS + Linux
 npm install            # 安装依赖（electron + electron-builder）
