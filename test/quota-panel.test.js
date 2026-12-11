@@ -57,6 +57,15 @@ describe("quota compact bubble", () => {
     });
   });
 
+  it("Cursor 按用量计费时显示 API 池剩余百分比", () => {
+    const summary = quotaPanel.__test.getCompactQuotaSummary({
+      cursor: { mode: "usage", remainingPercent: 93, autoRemainingPercent: 100, apiRemainingPercent: 97 },
+      codex: [],
+    });
+
+    assert.strictEqual(summary.cursorRemaining, "97%");
+  });
+
   it("直连账号缺少周额度时继续查找后续 CPA 账号", () => {
     const summary = quotaPanel.__test.getCompactQuotaSummary({
       cursor: null,
@@ -84,6 +93,17 @@ describe("quota compact bubble", () => {
       assert.ok(Number.isInteger(size.width) && size.width > 0);
       assert.ok(Number.isInteger(size.height) && size.height > 0);
     }
+  });
+
+  it("悬停面板不压住桌宠和紧凑气泡", () => {
+    const hitRect = { left: -20, top: 900, right: 40, bottom: 960 };
+    const wa = { x: 0, y: 0, width: 1700, height: 1080 };
+    const x = quotaPanel.__test.getHoverPanelX(hitRect, 45, wa);
+    assert.ok(x >= hitRect.right + 45);
+
+    const nearRight = { left: 1600, top: 900, right: 1660, bottom: 960 };
+    const flipped = quotaPanel.__test.getHoverPanelX(nearRight, 45, wa);
+    assert.ok(flipped + 340 <= nearRight.left);
   });
 
   it("始终放在桌宠右侧，不因屏幕剩余空间翻到左侧", () => {

@@ -242,6 +242,33 @@ describe("Cursor 工作日均", () => {
     }
   });
 
+  it("按用量计费套餐优先使用当前周期金额额度", () => {
+    const realNow = Date.now;
+    Date.now = () => new Date("2026-12-11T02:30:00Z").getTime();
+    try {
+      const result = quota.__test.buildQuotaData({
+        startOfMonth: "2026-11-18T07:23:21.000Z",
+        "gpt-4": { numRequests: 0, maxRequestUsage: null },
+        currentPeriod: {
+          billingCycleEnd: String(new Date("2026-12-18T07:23:21.000Z").getTime()),
+          planUsage: { totalSpend: 144, remaining: 1856, limit: 2000, autoPercentUsed: 0, apiPercentUsed: 3.2 },
+        },
+      }, null, null, 500);
+
+      assert.strictEqual(result.cursor.mode, "usage");
+      assert.strictEqual(result.cursor.used, 144);
+      assert.strictEqual(result.cursor.total, 2000);
+      assert.strictEqual(result.cursor.remaining, 1856);
+      assert.strictEqual(result.cursor.remainingPercent, 93);
+      assert.strictEqual(result.cursor.autoRemainingPercent, 100);
+      assert.strictEqual(result.cursor.apiRemainingPercent, 97);
+      assert.strictEqual(result.cursor.resetDate, "2026-12-18T07:23:21.000Z");
+      assert.strictEqual(result.cursor.daysRemaining, 8);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
   it("跨年账单区间需要两年节假日", () => {
     const realNow = Date.now;
     Date.now = () => new Date(2026, 11, 20, 12, 0, 0).getTime();

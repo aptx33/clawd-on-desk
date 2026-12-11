@@ -144,12 +144,31 @@ function httpPost(url, body, headers = {}) {
 
 // ── Cursor usage fetch ──
 
+// 按用量计费套餐（$ 额度）不再返回请求次数上限，额度只在当前计费周期接口里
+async function fetchCursorPeriodUsage(accessToken) {
+  try {
+    const data = await httpPost("https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage", {}, {
+      Authorization: `Bearer ${accessToken}`,
+      "Connect-Protocol-Version": "1",
+    });
+    return data && typeof data === "object" && data.planUsage ? data : null;
+  } catch (err) {
+    console.warn("[quota] Cursor period usage fetch failed:", err.message);
+    return null;
+  }
+}
+
+async function attachCursorPeriodUsage(data, accessToken) {
+  if (data && typeof data === "object") data.currentPeriod = await fetchCursorPeriodUsage(accessToken);
+  return data;
+}
+
 async function fetchCursorUsage(accessToken, clientId) {
   try {
     const data = await httpGet("https://api2.cursor.sh/auth/usage", {
       Authorization: `Bearer ${accessToken}`,
     });
-    return data;
+    return await attachCursorPeriodUsage(data, accessToken);
   } catch (err) {
     // token 可能过期，尝试 refresh
     if (!clientId) throw err;
@@ -163,9 +182,10 @@ async function fetchCursorUsage(accessToken, clientId) {
         client_id: clientId,
       });
       if (tokenData && tokenData.access_token) {
-        return await httpGet("https://api2.cursor.sh/auth/usage", {
+        const data = await httpGet("https://api2.cursor.sh/auth/usage", {
           Authorization: `Bearer ${tokenData.access_token}`,
         });
+        return await attachCursorPeriodUsage(data, tokenData.access_token);
       }
     } catch {}
     throw err;
@@ -774,29 +794,52 @@ function _clearHolidayDaysForTest() {
   _holidayDaysByYear.clear();
 }
 
+function _remainingFromUsedPercent(usedPercent) {
+  const used = Number(usedPercent);
+  if (usedPercent == null || !Number.isFinite(used)) return null;
+  return Math.max(0, Math.min(100, Math.round(100 - used)));
+}
+
 function buildQuotaData(cursorRaw, cpaData, codexDirect, cursorTotal) {
   const result = { cursor: null, codex: [], cpa: null, updatedAt: Date.now() };
 
   // Cursor
   if (cursorRaw && typeof cursorRaw === "object") {
-    const modelKeys = Object.keys(cursorRaw).filter((k) => k !== "startOfMonth");
+    const period = cursorRaw.currentPeriod;
+    const plan = period && period.planUsage;
+    // 按用量计费套餐：used/total/remaining 均为美分
+    const usageMode = !!plan && Number(plan.limit) > 0;
     let totalUsed = 0;
     let maxUsage = cursorTotal || 500;
-    for (const key of modelKeys) {
-      const entry = cursorRaw[key];
-      if (entry && typeof entry.numRequests === "number") totalUsed += entry.numRequests;
-      if (entry && typeof entry.maxRequestUsage === "number") maxUsage = entry.maxRequestUsage;
+    if (usageMode) {
+      maxUsage = Number(plan.limit);
+      totalUsed = Number(plan.totalSpend) || 0;
+    } else {
+      const modelKeys = Object.keys(cursorRaw).filter((k) => k !== "startOfMonth" && k !== "currentPeriod");
+      for (const key of modelKeys) {
+        const entry = cursorRaw[key];
+        if (entry && typeof entry.numRequests === "number") totalUsed += entry.numRequests;
+        if (entry && typeof entry.maxRequestUsage === "number") maxUsage = entry.maxRequestUsage;
+      }
     }
     const startOfMonth = cursorRaw.startOfMonth ? new Date(cursorRaw.startOfMonth) : null;
+    const cycleEnd = usageMode ? Number(period.billingCycleEnd) : NaN;
     let daysRemaining = 0;
     let resetDate = null;
     let workdayAvg = 0;
-    if (startOfMonth) {
+    if (Number.isFinite(cycleEnd) && cycleEnd > 0) {
+      resetDate = new Date(cycleEnd);
+    } else if (startOfMonth) {
       resetDate = new Date(startOfMonth);
       resetDate.setMonth(resetDate.getMonth() + 1);
+    }
+    if (resetDate) {
       daysRemaining = Math.max(0, Math.ceil((resetDate - Date.now()) / 86400000));
     }
-    const remaining = Math.max(0, maxUsage - totalUsed);
+    const planRemaining = usageMode ? Number(plan.remaining) : NaN;
+    const remaining = Number.isFinite(planRemaining)
+      ? Math.max(0, planRemaining)
+      : Math.max(0, maxUsage - totalUsed);
     // 日均：剩余额度 / 距重置的自然日天数（周期 = startOfMonth 起一个自然月），四舍五入为整数次
     const dailyAvg = daysRemaining > 0 ? Math.round(remaining / daysRemaining) : 0;
     // 工作日均：按国务院放假/调休后的真实剩余工作日均摊（无表则退回周一到周五）
@@ -808,6 +851,7 @@ function buildQuotaData(cursorRaw, cpaData, codexDirect, cursorTotal) {
     }
 
     result.cursor = {
+      mode: usageMode ? "usage" : "requests",
       used: totalUsed,
       total: maxUsage,
       remaining,
@@ -816,6 +860,10 @@ function buildQuotaData(cursorRaw, cpaData, codexDirect, cursorTotal) {
       workdayAvg,
       resetDate: resetDate ? resetDate.toISOString() : null,
       percent: maxUsage > 0 ? Math.round((totalUsed / maxUsage) * 100) : 0,
+      remainingPercent: maxUsage > 0 ? Math.max(0, Math.min(100, Math.round((remaining / maxUsage) * 100))) : 0,
+      // Auto/Composer 池与第三方模型 API 池分别计量
+      autoRemainingPercent: usageMode ? _remainingFromUsedPercent(plan.autoPercentUsed) : null,
+      apiRemainingPercent: usageMode ? _remainingFromUsedPercent(plan.apiPercentUsed) : null,
     };
   }
 

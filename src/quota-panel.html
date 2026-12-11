@@ -547,18 +547,33 @@ function renderCursor(data) {
   const pctRemaining = data.total > 0 ? Math.round((data.remaining / data.total) * 100) : 0;
   const resetLabel = data.resetDate ? formatResetDurationFromIso(data.resetDate) : '';
   const resetTime = data.resetDate ? formatResetDateShort(data.resetDate) : '';
-  const valueText = `${data.used} / ${data.total}${resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : ''}`;
-  return `
+  const resetTimeMarkup = resetTime ? `<span class="bar-reset-time">${resetTime}</span>` : '';
+  const header = `
     <div class="section-header">
       <span class="section-dot" style="background:var(--dot-cursor)"></span>
       <span class="section-title">Cursor</span>
       <span class="section-account"><span class="cred-plan cred-plan-pro">Pro</span></span>
-    </div>
+    </div>`;
+  // 按用量计费：接口只给 Auto / API 两个池的百分比，金额只有总量
+  if (data.mode === 'usage' && Number.isFinite(data.autoRemainingPercent) && Number.isFinite(data.apiRemainingPercent)) {
+    const usd = (cents) => `$${(cents / 100).toFixed(2)}`;
+    return `${header}
+    ${makeBar(`Auto${resetCountdownMarkup(resetLabel)}`, data.autoRemainingPercent, `${data.autoRemainingPercent}%${resetTimeMarkup}`)}
+    ${makeBar('API', data.apiRemainingPercent, `${data.apiRemainingPercent}%`)}
+    <div class="cursor-stats">
+      <span class="stat-chip">总用量 <span class="stat-num">${usd(data.used)} / ${usd(data.total)}</span></span>
+    </div>`;
+  }
+  const usageMode = data.mode === 'usage';
+  const fmt = (n) => usageMode ? `$${(n / 100).toFixed(2)}` : `${n}`;
+  const unit = usageMode ? '' : ' 次';
+  const valueText = `${fmt(data.used)} / ${fmt(data.total)}${resetTimeMarkup}`;
+  return `${header}
     ${makeBar(resetCountdownMarkup(resetLabel, true), pctRemaining, valueText)}
     <div class="cursor-stats">
-      <span class="stat-chip">剩余 <span class="stat-num">${data.remaining}</span> 次</span>
-      <span class="stat-chip">日均 <span class="stat-num">${data.dailyAvg}</span> 次</span>
-      <span class="stat-chip">工作日均 <span class="stat-num">${data.workdayAvg ?? 0}</span> 次</span>
+      <span class="stat-chip">剩余 <span class="stat-num">${fmt(data.remaining)}</span>${unit}</span>
+      <span class="stat-chip">日均 <span class="stat-num">${fmt(data.dailyAvg)}</span>${unit}</span>
+      <span class="stat-chip">工作日均 <span class="stat-num">${fmt(data.workdayAvg ?? 0)}</span>${unit}</span>
     </div>`;
 }
 

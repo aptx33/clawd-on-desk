@@ -10,7 +10,7 @@ const isMac = process.platform === "darwin";
 const PANEL_WIDTH = 340;
 const HOVER_SHOW_DELAY = 2000;
 const HOVER_HIDE_DELAY = 500;
-const HOVER_PANEL_LEFT_SHIFT = 72;
+const HOVER_PANEL_GAP = 6;
 const TRAY_REOPEN_GUARD_MS = 300;
 const MAC_TOPMOST_LEVEL = "pop-up-menu";
 const COMPACT_MAX_HEIGHT = 65;
@@ -29,9 +29,16 @@ function canShowCompact(ctx, panelMode = null) {
 }
 
 function getCompactQuotaSummary(data) {
-  const cursorRemaining = Number.isFinite(data?.cursor?.remaining)
-    ? String(Math.max(0, Math.round(data.cursor.remaining)))
-    : "--";
+  let cursorRemaining = "--";
+  if (data?.cursor?.mode === "usage") {
+    // 按用量计费时气泡只放 API 池，Auto 池在悬停面板查看
+    const pct = Number.isFinite(data.cursor.apiRemainingPercent)
+      ? data.cursor.apiRemainingPercent
+      : data.cursor.remainingPercent;
+    if (Number.isFinite(pct)) cursorRemaining = `${pct}%`;
+  } else if (Number.isFinite(data?.cursor?.remaining)) {
+    cursorRemaining = String(Math.max(0, Math.round(data.cursor.remaining)));
+  }
   let codexRemaining = "--";
 
   for (const credential of data?.codex || []) {
@@ -64,6 +71,15 @@ function getCompactBubbleBounds(hitRect, petArea, size) {
 
   y = Math.max(petArea.y, Math.min(y, petArea.y + petArea.height - size.height));
   return { x, y, width: size.width, height: size.height };
+}
+
+// 悬停面板不与桌宠及右侧紧凑气泡重叠：优先放在气泡右侧，放不下再翻到桌宠左侧
+function getHoverPanelX(hitRect, compactWidth, workArea) {
+  const rightX = Math.round(hitRect.right + COMPACT_GAP + compactWidth + HOVER_PANEL_GAP);
+  if (rightX + PANEL_WIDTH <= workArea.x + workArea.width) return rightX;
+  const leftX = Math.round(hitRect.left - PANEL_WIDTH - HOVER_PANEL_GAP);
+  if (leftX >= workArea.x) return leftX;
+  return Math.max(workArea.x, workArea.x + workArea.width - PANEL_WIDTH);
 }
 
 module.exports = function initQuotaPanel(ctx) {
@@ -238,15 +254,13 @@ module.exports = function initQuotaPanel(ctx) {
     const bounds = petWin.getBounds();
     const hitRect = ctx.getHitRectScreen(bounds);
 
-    // hover 面板向左收一点，减少贴近屏幕右侧时遮挡旁边内容
-    let x = Math.round(hitRect.right + 8 - HOVER_PANEL_LEFT_SHIFT);
+    const visibleHeight = ctx.getPetVisibleHeight
+      ? ctx.getPetVisibleHeight(bounds)
+      : hitRect.bottom - hitRect.top;
+    const compactWidth = getCompactBubbleSize(visibleHeight).width;
     let y = Math.round((hitRect.top + hitRect.bottom) / 2 - _panelHeight / 2);
-
-    // 检查是否超出屏幕，超出则改为左侧
-    const wa = ctx.getNearestWorkArea(x, y);
-    if (x + PANEL_WIDTH > wa.x + wa.width) {
-      x = Math.round(hitRect.left - PANEL_WIDTH - 8 - HOVER_PANEL_LEFT_SHIFT);
-    }
+    const wa = ctx.getNearestWorkArea(Math.round(hitRect.right), y);
+    const x = getHoverPanelX(hitRect, compactWidth, wa);
     // Y 边界钳制（底部留 20px 间距）
     const BOTTOM_MARGIN = 20;
     y = Math.max(wa.y, Math.min(y, wa.y + wa.height - _panelHeight - BOTTOM_MARGIN));
@@ -460,4 +474,5 @@ module.exports.__test = {
   getCompactQuotaSummary,
   getCompactBubbleSize,
   getCompactBubbleBounds,
+  getHoverPanelX,
 };
